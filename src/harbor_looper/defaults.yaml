@@ -1,0 +1,47 @@
+# Looper settings. Every path and prompt lives here, nothing is fixed in code.
+# Override with the `looper` agent kwarg (a YAML file path or a mapping);
+# `time_budget_sec` and `deliverables` can also be passed directly.
+# In an override, a mapping is merged key by key and `null` removes a
+# default mapping (for example `subagents: {digger: null}`).
+
+paths:
+  # Sandbox folders that `snapshot` saves (the task's graded work). Required,
+  # absolute.
+  deliverables: []
+  # Sandbox folder for the tool, the snapshots and the diggers' copies. Must
+  # not be inside a deliverable.
+  sandbox_dir: /looper
+  # Where the two commands are linked so they are on the PATH.
+  bin_dir: /usr/local/bin
+
+# Total time the agent has, in seconds, counted from setup by the sandbox's
+# clock. When set, `snapshot` and `snapshots` print the time left. null means
+# they do not mention time.
+time_budget_sec: null
+
+# Text added to Claude Code's system prompt. The task prompt is not changed.
+# Prompt files are relative to the settings file that names them, else to
+# this package. `$name` placeholders are filled in (see agent.py).
+system_note: prompts/system_note.md
+
+# Subagents offered to the main agent. `tools: null` gives every tool.
+subagents:
+  explorer:
+    description: >-
+      Works out why the results are where they are and proposes directions
+      that address the causes. Starts fresh, reads the record and the
+      transcript, and runs short tests of its own. Use it when progress
+      slows, when a score does not hold up on held-out data, or before
+      choosing what to try next.
+    prompt: prompts/explorer.md
+    tools: null
+    model: null
+  digger:
+    description: >-
+      Works one given direction through in depth in its own copy of the work
+      and reports a held-out score against the starting version. Give it one
+      clear direction and the cause it is meant to address. Several can run
+      in parallel.
+    prompt: prompts/digger.md
+    tools: null
+    model: null
