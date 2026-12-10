@@ -1,0 +1,5 @@
+# The first real pilot: a 2-hour budget.
+paths:
+  deliverables: [/app/method]
+limits:
+  time_budget_sec: 7200

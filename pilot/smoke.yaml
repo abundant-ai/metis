@@ -1,0 +1,7 @@
+# A 20-minute run to check the mechanics: resume, snapshots, journal, wrap-up.
+paths:
+  deliverables: [/app/method]
+limits:
+  time_budget_sec: 1200
+  wrap_up_sec: 180
+  finalize_reserve_sec: 60

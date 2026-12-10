@@ -1,0 +1,6 @@
+# A full-budget run: the task's own 20-hour limit, less a small margin so
+# Looper finishes before Harbor's deadline.
+paths:
+  deliverables: [/app/method]
+limits:
+  time_budget_sec: 71400
