@@ -1,11 +1,13 @@
 [project]
-name = "harbor-looper"
+name = "harbor-metis"
 version = "0.1.0"
-description = "Looper: a loop harness for long-horizon research tasks, as a Harbor agent"
+description = "Metis: Claude Code harnesses for long research tasks (Harbor agents metis-v1 and metis-v2)"
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
     "harbor",
+    # metis-v1 uses it for the journal summarizer and cost estimates.
+    "litellm>=1.97.0,<2",
     "pydantic>=2.11.7,<3",
     "pyyaml>=6",
 ]
@@ -23,7 +25,7 @@ requires = ["hatchling>=1.27"]
 build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.wheel]
-packages = ["src/harbor_looper"]
+packages = ["src/harbor_metis"]
 
 # The Harbor that Oddish runs (abundant-ai/harbor-mainline pin).
 [tool.uv.sources]
@@ -45,4 +47,4 @@ ignore = ["E501"]
 
 [tool.ruff.lint.per-file-ignores]
 # Runs inside task sandboxes, on whatever Python they have.
-"src/harbor_looper/tools/looper_tool.py" = ["UP"]
+"src/harbor_metis/v2/tools/metis_tool.py" = ["UP"]

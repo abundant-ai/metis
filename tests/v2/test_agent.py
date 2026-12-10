@@ -5,13 +5,13 @@ from types import SimpleNamespace
 
 import pytest
 
-from harbor_looper import Looper
-from harbor_looper.settings import load_settings
+from harbor_metis import MetisV2
+from harbor_metis.v2.settings import load_settings
 
 
 def make(tmp_path, **kwargs):
     kwargs.setdefault("deliverables", "/app/method")
-    return Looper(
+    return MetisV2(
         logs_dir=tmp_path / "agent", model_name="anthropic/claude-opus-5-5", **kwargs
     )
 
@@ -23,7 +23,7 @@ def test_system_note_describes_the_tools_and_keeps_the_users_note(tmp_path):
         "snapshots",
         "explorer",
         "digger",
-        "/logs/agent/looper/snapshots.yaml",
+        "/logs/agent/metis/snapshots.yaml",
         "held-out",
         "/app/method",
     ):
@@ -57,12 +57,11 @@ def test_subagents_are_passed_to_claude_code(tmp_path):
     assert "tools" not in agent._agents["digger"]
     explorer = agent._agents["explorer"]["prompt"]
     assert "why their results are where they are" in explorer
-    assert "/looper/work/explorer-" in explorer and "$" not in explorer
+    assert "/metis/work/explorer-" in explorer and "$" not in explorer
     assert "/logs/agent/claude-code.txt" in agent._agents["explorer"]["prompt"]
     digger = agent._agents["digger"]["prompt"]
     assert (
-        "mkdir -p /looper/work/<name> && cp -a /app/method /looper/work/<name>/"
-        in digger
+        "mkdir -p /metis/work/<name> && cp -a /app/method /metis/work/<name>/" in digger
     )
     assert "Do not run `snapshot`" in digger and "quick check" in digger
     assert "$" not in digger
@@ -72,7 +71,7 @@ def test_subagents_are_passed_to_claude_code(tmp_path):
 
 def test_what_the_trial_ran_with_is_saved(tmp_path):
     make(tmp_path, time_budget_sec=3600)
-    saved = json.loads((tmp_path / "agent/looper/resolved.json").read_text())
+    saved = json.loads((tmp_path / "agent/metis/resolved.json").read_text())
     assert saved["settings"]["time_budget_sec"] == 3600
     assert (
         "explorer" in saved["subagents"] and "snapshot --what" in saved["system_note"]
@@ -82,11 +81,11 @@ def test_what_the_trial_ran_with_is_saved(tmp_path):
 def test_settings_layers_and_removal(tmp_path):
     agent = make(
         tmp_path,
-        looper={"paths": {"sandbox_dir": "/work/lp"}, "subagents": {"digger": None}},
+        metis={"paths": {"sandbox_dir": "/work/lp"}, "subagents": {"digger": None}},
     )
     assert set(agent._agents) == {"explorer"}
     assert agent.layout.snapshots_dir == "/work/lp/snapshots"
-    none = make(tmp_path, looper={"subagents": None})
+    none = make(tmp_path, metis={"subagents": None})
     assert "--agents" not in none._build_claude_command("'task'", "")
 
 
@@ -94,8 +93,8 @@ def test_a_prompt_next_to_the_settings_file_is_used(tmp_path):
     (tmp_path / "note.md").write_text(
         "Custom note for $deliverables with {braces} and $unknown."
     )
-    (tmp_path / "looper.yaml").write_text("system_note: note.md\n")
-    agent = make(tmp_path, looper=str(tmp_path / "looper.yaml"))
+    (tmp_path / "metis.yaml").write_text("system_note: note.md\n")
+    agent = make(tmp_path, metis=str(tmp_path / "metis.yaml"))
     assert agent.options.append_system_prompt == (
         "Custom note for /app/method with {braces} and $unknown."
     )
@@ -107,10 +106,10 @@ def test_a_prompt_next_to_the_settings_file_is_used(tmp_path):
         ({"paths": {"deliverables": []}}, "empty"),
         ({"paths": {"deliverables": ["app/method"]}}, "absolute"),
         (
-            {"paths": {"deliverables": ["/app"], "sandbox_dir": "/app/looper"}},
+            {"paths": {"deliverables": ["/app"], "sandbox_dir": "/app/metis"}},
             "contain",
         ),
-        ({"paths": {"deliverables": ["/looper/x"]}}, "contain"),
+        ({"paths": {"deliverables": ["/metis/x"]}}, "contain"),
         (
             {"paths": {"deliverables": ["/app/method"]}, "time_budget_sec": -5},
             "greater",
@@ -130,7 +129,7 @@ def test_bad_settings_fail_early_with_a_reason(bad, message):
 def test_oversized_prompts_are_refused(tmp_path):
     (tmp_path / "big.md").write_text("x" * 40_000)
     with pytest.raises(ValueError, match="command line"):
-        make(tmp_path, looper={"system_note": str(tmp_path / "big.md")})
+        make(tmp_path, metis={"system_note": str(tmp_path / "big.md")})
 
 
 class Env:
@@ -143,7 +142,9 @@ class Env:
     async def exec(self, command, user=None, **_):
         self.calls.append((user, command))
         rc = self.install_rc if command.startswith("set -e") else 0
-        return SimpleNamespace(return_code=rc, stdout="", stderr="Looper needs python3")
+        return SimpleNamespace(
+            return_code=rc, stdout="", stderr="metis-v2 needs python3"
+        )
 
     async def upload_file(self, source, target):
         self.uploads.append(target)
@@ -161,19 +162,18 @@ async def test_configure_installs_the_tool_and_checks_as_the_agent(
     monkeypatch.setattr(agent, "exec_as_agent", as_agent)
     env = Env()
     await agent.configure(env)
-    assert env.uploads == ["/looper/looper_tool.py", "/looper/config.json"]
-    config = json.loads((tmp_path / "agent/looper/tool-config.json").read_text())
+    assert env.uploads == ["/metis/metis_tool.py", "/metis/config.json"]
+    config = json.loads((tmp_path / "agent/metis/tool-config.json").read_text())
     assert config == {
         "paths": ["/app/method"],
-        "snapshots_dir": "/looper/snapshots",
-        "work_dir": "/looper/work",
-        "record_dir": "/logs/agent/looper",
+        "snapshots_dir": "/metis/snapshots",
+        "work_dir": "/metis/work",
+        "record_dir": "/logs/agent/metis",
         "time_budget_sec": 3600,
     }
     script = env.calls[-1][1]
     assert (
-        "command -v python3" in script
-        and "python3 /looper/looper_tool.py init" in script
+        "command -v python3" in script and "python3 /metis/metis_tool.py init" in script
     )
     assert "already exists in the image" in script
     assert seen == ["snapshots >/dev/null"]

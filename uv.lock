@@ -1285,11 +1285,12 @@ tus = [
 ]
 
 [[package]]
-name = "harbor-looper"
+name = "harbor-metis"
 version = "0.1.0"
 source = { editable = "." }
 dependencies = [
     { name = "harbor" },
+    { name = "litellm" },
     { name = "pydantic" },
     { name = "pyyaml" },
 ]
@@ -1305,6 +1306,7 @@ dev = [
 [package.metadata]
 requires-dist = [
     { name = "harbor", git = "https://github.com/abundant-ai/harbor-mainline?rev=10e29ef6d3c4c5714ad2a8f09a221c4a1c209a9d" },
+    { name = "litellm", specifier = ">=1.97.0,<2" },
     { name = "pydantic", specifier = ">=2.11.7,<3" },
     { name = "pyyaml", specifier = ">=6" },
 ]

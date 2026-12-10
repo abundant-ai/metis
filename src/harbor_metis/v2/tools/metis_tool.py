@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""The Looper commands, run by the agent inside the sandbox.
+"""The metis-v2 commands, run by the agent inside the sandbox.
 
     snapshot --what "..." [--status kept] [--metric m --value 0.61 --held-out yes]
              [--next "an idea"]...

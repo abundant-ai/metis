@@ -1,4 +1,4 @@
-"""Looper: plain Claude Code plus two commands and two subagents.
+"""metis-v2: plain Claude Code plus two commands and two subagents.
 
 - `snapshot` saves the current work and adds a structured entry to a record.
 - `snapshots` lists the record.
@@ -21,17 +21,16 @@ after construction):
 import json
 import shlex
 from dataclasses import dataclass
-from importlib import metadata
 from pathlib import Path
 from string import Template
 from typing import Any, override
 
-from harbor.agents.installed.claude_code import ClaudeCode, ClaudeCodeOptions
+from harbor.agents.installed.claude_code import ClaudeCode
 from harbor.environments.base import BaseEnvironment
 from harbor.models.trial.paths import EnvironmentPaths
-from pydantic import Field
 
-from harbor_looper.settings import PACKAGE_DIR, Settings, load_settings
+from harbor_metis.common import MetisOptions, save_resolved
+from harbor_metis.v2.settings import PACKAGE_DIR, Settings, load_settings
 
 TOOL_NAMES = ("snapshot", "snapshots")
 # The system note and the subagents travel on the command line. Sandbox
@@ -41,7 +40,7 @@ MAX_PROMPT_BYTES = 32_000
 
 @dataclass(frozen=True)
 class Layout:
-    """Every sandbox path Looper uses, in one place."""
+    """Every sandbox path metis-v2 uses, in one place."""
 
     deliverables: tuple[str, ...]
     home: str
@@ -51,7 +50,7 @@ class Layout:
 
     @property
     def tool(self) -> str:
-        return f"{self.home}/looper_tool.py"
+        return f"{self.home}/metis_tool.py"
 
     @property
     def config(self) -> str:
@@ -100,7 +99,7 @@ def make_layout(settings: Settings, environment_logs_dir: Any) -> Layout:
         home=settings.paths.sandbox_dir.rstrip("/"),
         bin_dir=settings.paths.bin_dir.rstrip("/"),
         # Under the agent's log folder, so Harbor collects the record itself.
-        record_dir=f"{logs}/looper",
+        record_dir=f"{logs}/metis",
         transcript=f"{logs}/claude-code.txt",
     )
 
@@ -127,32 +126,18 @@ def build_agents(settings: Settings, layout: Layout) -> dict[str, dict[str, Any]
     return agents
 
 
-class LooperOptions(ClaudeCodeOptions):
-    """Claude Code's options plus Looper's own (see defaults.yaml)."""
-
-    looper: str | dict[str, Any] | None = Field(
-        default=None, description="Looper settings: a YAML file path or a mapping."
-    )
-    time_budget_sec: float | None = Field(
-        default=None, description="Total time the agent has, in seconds."
-    )
-    deliverables: str | list[str] | None = Field(
-        default=None, description="Sandbox folders to snapshot, comma-separated."
-    )
-
-
-class Looper(ClaudeCode):
-    options_model = LooperOptions
-    options: LooperOptions
+class MetisV2(ClaudeCode):
+    options_model = MetisOptions
+    options: MetisOptions
 
     @staticmethod
     @override
     def name() -> str:
-        return "looper"
+        return "metis-v2"
 
     def __init__(self, logs_dir: Path, *args: Any, **kwargs: Any):
         settings = load_settings(
-            kwargs.get("looper"),
+            kwargs.get("metis"),
             time_budget_sec=kwargs.get("time_budget_sec"),
             deliverables=kwargs.get("deliverables"),
         )
@@ -164,7 +149,7 @@ class Looper(ClaudeCode):
         size = len(note.encode()) + len(json.dumps(agents).encode())
         if size > MAX_PROMPT_BYTES:
             raise ValueError(
-                f"Looper's system note and subagent prompts are {size} bytes, over "
+                f"The system note and subagent prompts are {size} bytes, over "
                 f"the {MAX_PROMPT_BYTES} that fit on a command line"
             )
         # Passed as an option, not set afterwards: Harbor rebuilds options
@@ -172,27 +157,13 @@ class Looper(ClaudeCode):
         own = kwargs.get("append_system_prompt")
         kwargs["append_system_prompt"] = f"{own}\n\n{note}" if own else note
         super().__init__(logs_dir, *args, **kwargs)
-        self.looper, self.layout, self._agents = settings, layout, agents
-        self._save_resolved(note)
-
-    def _save_resolved(self, note: str) -> None:
-        """Keep what this trial actually ran with next to its logs."""
-        try:
-            version = metadata.version("harbor-looper")
-        except metadata.PackageNotFoundError:
-            version = "unknown"
-        folder = Path(self.logs_dir) / "looper"
-        folder.mkdir(parents=True, exist_ok=True)
-        (folder / "resolved.json").write_text(
-            json.dumps(
-                {
-                    "looper_version": version,
-                    "settings": self.looper.model_dump(),
-                    "system_note": note,
-                    "subagents": self._agents,
-                },
-                indent=2,
-            )
+        self.metis, self.layout, self._agents = settings, layout, agents
+        save_resolved(
+            logs_dir,
+            self.name(),
+            settings.model_dump(),
+            system_note=note,
+            subagents=agents,
         )
 
     @override
@@ -211,7 +182,7 @@ class Looper(ClaudeCode):
         lines = [
             "set -e",
             "command -v python3 >/dev/null 2>&1 || "
-            "{ echo 'Looper needs python3 in the task image' >&2; exit 41; }",
+            "{ echo 'metis-v2 needs python3 in the task image' >&2; exit 41; }",
             f"chmod 755 {tool}",
             f"mkdir -p {bin_dir}",
         ]
@@ -237,23 +208,23 @@ class Looper(ClaudeCode):
         logs = str(self.environment_logs_dir).rstrip("/")
         if not lay.record_dir.startswith(logs + "/"):
             raise RuntimeError(
-                f"Harbor moved the agent log folder to {logs} after Looper wrote "
+                f"Harbor moved the agent log folder to {logs} after metis-v2 wrote "
                 f"its prompts for {lay.record_dir}"
             )
-        local = Path(self.logs_dir) / "looper" / "tool-config.json"
+        local = Path(self.logs_dir) / "metis" / "tool-config.json"
         local.write_text(
-            json.dumps(lay.tool_config(self.looper.time_budget_sec), indent=2)
+            json.dumps(lay.tool_config(self.metis.time_budget_sec), indent=2)
         )
         await environment.exec(
             f"mkdir -p {shlex.quote(lay.home)} {shlex.quote(lay.record_dir)}",
             user="root",
         )
-        await environment.upload_file(PACKAGE_DIR / "tools/looper_tool.py", lay.tool)
+        await environment.upload_file(PACKAGE_DIR / "tools/metis_tool.py", lay.tool)
         await environment.upload_file(local, lay.config)
         result = await environment.exec(self.install_script(), user="root")
         if result.return_code != 0:
             detail = str(result.stderr or result.stdout or "").strip()[-300:]
-            raise RuntimeError(f"Looper tools did not install: {detail}")
+            raise RuntimeError(f"Metis tools did not install: {detail}")
         # Check as the agent itself, since that is who will call them.
         try:
             await self.exec_as_agent(environment, "snapshots >/dev/null")

@@ -12,31 +12,31 @@ from pathlib import Path
 import pytest
 import yaml
 
-TOOL = Path(__file__).resolve().parents[1] / "src/harbor_looper/tools/looper_tool.py"
+TOOL = Path(__file__).resolve().parents[2] / "src/harbor_metis/v2/tools/metis_tool.py"
 
 
 def setup(tmp_path, budget=None, paths=None):
     work = tmp_path / "app/method"
     work.mkdir(parents=True)
     (work / "run.py").write_text("v1\n")
-    home = tmp_path / "looper"
+    home = tmp_path / "metis"
     home.mkdir()
-    shutil.copy(TOOL, home / "looper_tool.py")
+    shutil.copy(TOOL, home / "metis_tool.py")
     config = {
         "paths": paths or [str(work)],
         "snapshots_dir": str(home / "snapshots"),
         "work_dir": str(home / "work"),
-        "record_dir": str(tmp_path / "logs/looper"),
+        "record_dir": str(tmp_path / "logs/metis"),
         "time_budget_sec": budget,
     }
     (home / "config.json").write_text(json.dumps(config))
     assert run(home, "init").returncode == 0
-    return work, home, tmp_path / "logs/looper"
+    return work, home, tmp_path / "logs/metis"
 
 
 def run(home, *args, python=sys.executable):
     return subprocess.run(
-        [python, str(home / "looper_tool.py"), *args], capture_output=True, text=True
+        [python, str(home / "metis_tool.py"), *args], capture_output=True, text=True
     )
 
 
@@ -81,7 +81,7 @@ def test_snapshots_lists_the_record_and_works_through_symlinks(tmp_path):
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
     for name in ("snapshot", "snapshots"):
-        (bin_dir / name).symlink_to(home / "looper_tool.py")
+        (bin_dir / name).symlink_to(home / "metis_tool.py")
     out = subprocess.run(
         [
             sys.executable,

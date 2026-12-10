@@ -1,0 +1,1 @@
+You stopped with {time_left} of your time left. Your files are as you left them. A record of what you have tried so far is in {journal_path}, and copies of your earlier versions are in {snapshots_dir}. Continue working on the task.
