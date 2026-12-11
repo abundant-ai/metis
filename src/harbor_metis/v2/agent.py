@@ -9,13 +9,14 @@ The agent learns about them from a short note added to Claude Code's system
 prompt. The task prompt is not changed, and there is no controller: the run
 starts and ends exactly as plain Claude Code does.
 
-How it plugs into Harbor (all through documented hooks, no state is changed
-after construction):
+How it plugs into Harbor (through MetisClaudeCode, see base.py):
 - the system note goes in as the `append_system_prompt` option, so Harbor
   keeps it when it rebuilds options (for example on a network policy change),
 - `configure()` installs the tool once per trial, so a retry or a resumed
   run does not reset the clock,
-- `_build_claude_command()` adds the `--agents` flag.
+- `extra_cli_flags()` adds the `--agents` flag,
+- after the run, the main session's start event is checked for the
+  subagents, and the result is reported as `metis.health`.
 """
 
 import json
@@ -25,11 +26,11 @@ from pathlib import Path
 from string import Template
 from typing import Any, override
 
-from harbor.agents.installed.claude_code import ClaudeCode
 from harbor.environments.base import BaseEnvironment
 from harbor.models.trial.paths import EnvironmentPaths
 
-from harbor_metis.common import MetisOptions, save_resolved
+from harbor_metis.base import STREAM_FILE, MetisClaudeCode, harbor_build, init_event
+from harbor_metis.common import save_resolved
 from harbor_metis.v2.settings import PACKAGE_DIR, Settings, load_settings
 
 TOOL_NAMES = ("snapshot", "snapshots")
@@ -126,10 +127,7 @@ def build_agents(settings: Settings, layout: Layout) -> dict[str, dict[str, Any]
     return agents
 
 
-class MetisV2(ClaudeCode):
-    options_model = MetisOptions
-    options: MetisOptions
-
+class MetisV2(MetisClaudeCode):
     @staticmethod
     @override
     def name() -> str:
@@ -164,15 +162,47 @@ class MetisV2(ClaudeCode):
             settings.model_dump(),
             system_note=note,
             subagents=agents,
+            harbor=harbor_build(),
         )
 
     @override
-    def _build_claude_command(self, escaped_instruction: str, extra_flags: str) -> str:
-        if self._agents:
-            extra_flags = (
-                f"--agents {shlex.quote(json.dumps(self._agents))} {extra_flags}"
+    def extra_cli_flags(self) -> list[str]:
+        if not self._agents:
+            return []
+        return ["--agents", shlex.quote(json.dumps(self._agents))]
+
+    def health(self) -> dict[str, Any]:
+        """Did the subagents reach Claude Code? Read from the main session's
+        start event in the collected log, after the run."""
+        try:
+            lines = (
+                (Path(self.logs_dir) / STREAM_FILE)
+                .read_text(errors="replace")
+                .splitlines()
             )
-        return super()._build_claude_command(escaped_instruction, extra_flags)
+        except OSError:
+            return {"stream": "missing"}
+        event = init_event(lines)
+        if event is None:
+            return {"stream": "no start event"}
+        listed = set(event.get("agents") or [])
+        missing = sorted(set(self._agents) - listed)
+        if missing:
+            self.logger.error(f"Metis subagents missing from Claude Code: {missing}")
+        return {
+            "model": event.get("model"),
+            "subagents_expected": sorted(self._agents),
+            "subagents_missing": missing,
+            "ok": not missing,
+        }
+
+    @override
+    def metis_report(self) -> dict[str, Any]:
+        health = self.health()
+        folder = Path(self.logs_dir) / "metis"
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / "health.json").write_text(json.dumps(health, indent=2))
+        return {"agent": self.name(), "health": health}
 
     def install_script(self) -> str:
         """The root shell script that puts the commands on the PATH and stamps

@@ -16,11 +16,11 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, override
 
-from harbor.agents.installed.claude_code import ClaudeCode
 from harbor.environments.base import BaseEnvironment
 from harbor.models.agent.context import AgentContext
 
-from harbor_metis.common import MetisOptions, save_resolved
+from harbor_metis.base import MetisClaudeCode, harbor_build
+from harbor_metis.common import save_resolved
 from harbor_metis.v1.journal import (
     Entry,
     Journal,
@@ -67,7 +67,8 @@ class Outcome:
     """How one session ended.
 
     end_reason is one of: model_stopped, timed_out, provider_error, crashed,
-    sandbox_dead.
+    no_data (the session left no readable output, so nothing is known about
+    what the model did), sandbox_dead.
     """
 
     end_reason: str
@@ -77,12 +78,11 @@ class Outcome:
     lines: list[str] = field(default_factory=list)
     first_line: int = 1
     error: str | None = None
+    # The sandbox file that holds this round's stream.
+    round_path: str | None = None
 
 
-class MetisV1(ClaudeCode):
-    options_model = MetisOptions
-    options: MetisOptions
-
+class MetisV1(MetisClaudeCode):
     @staticmethod
     @override
     def name() -> str:
@@ -102,6 +102,7 @@ class MetisV1(ClaudeCode):
             templates={
                 name: self.metis.template(name) for name in self.metis.templates
             },
+            harbor=harbor_build(),
         )
         paths = self.metis.paths
         self._host_dir = Path(logs_dir) / paths.host_dir
@@ -114,8 +115,14 @@ class MetisV1(ClaudeCode):
             self.metis.limits.max_snapshot_mb,
             self.logger,
         )
-        self._stream_lines_seen = 0
-        self._append_stream = False
+        # The conversation to continue. Metis tracks it itself rather than
+        # relying on Harbor, whose versions handle it differently.
+        self._session_id: str | None = None
+        self._rounds_without_data = 0
+        # Rounds are numbered across the whole trial, so a second run() in the
+        # same trial (a multi-step task) never reuses a file name.
+        self._round_counter = 0
+        self._run_rounds: list[str] = []
         # Claude Code's own running total per session id, and our estimate
         # from token usage summed over every session (always available).
         self._costs: dict[str | None, float] = {}
@@ -144,10 +151,6 @@ class MetisV1(ClaudeCode):
             return None
 
     @property
-    def _stream_path(self) -> str:
-        return (self.environment_logs_dir / "claude-code.txt").as_posix()
-
-    @property
     def _journal_sandbox_path(self) -> str:
         return f"{self._sandbox_dir}/journal.yaml"
 
@@ -164,47 +167,20 @@ class MetisV1(ClaudeCode):
         return max(sum(self._costs.values()), self._cost_estimate)
 
     @override
-    def populate_context_post_run(self, context: AgentContext) -> None:
-        """Harbor fills tokens, cost and the trajectory only into an empty
-        context, so the Metis summary is added after that, not during run()."""
-        super().populate_context_post_run(context)
-        if self._summary:
-            context.metadata = {**(context.metadata or {}), "metis": self._summary}
+    def metis_report(self) -> dict[str, Any]:
+        return self._summary
+
+    @override
+    def reported_cost_usd(self) -> float | None:
+        """The controller's own total over every session. Harbor reads cost
+        from the stream file, and some versions take only its first result."""
+        cost = self._cost()
+        return cost if cost > 0 else None
 
     def _log(self, row: dict[str, Any]) -> None:
         self._host_dir.mkdir(parents=True, exist_ok=True)
         with (self._host_dir / "log.jsonl").open("a") as f:
             f.write(json.dumps({"at": now_iso(), **row}, default=str) + "\n")
-
-    @override
-    def _build_claude_command(self, escaped_instruction: str, extra_flags: str) -> str:
-        """Every session after the first appends to the one stream file, so
-        line numbers stay valid as pointers and no session's cost is lost."""
-        command = super()._build_claude_command(escaped_instruction, extra_flags)
-        if self._append_stream and "| tee -a " not in command:
-            command = command.replace("| tee ", "| tee -a ", 1)
-        return command
-
-    async def _claude(
-        self,
-        prompt: str,
-        environment: BaseEnvironment,
-        context: AgentContext,
-        *,
-        resume: bool,
-    ) -> None:
-        """One Claude Code session. Only the task prompt of the first session
-        goes through Harbor's prompt template."""
-        template = self._prompt_template_path
-        if self._append_stream:
-            self._prompt_template_path = None
-        self._resume = resume
-        try:
-            await ClaudeCode.run(self, prompt, environment, context)
-        finally:
-            self._resume = False
-            self._prompt_template_path = template
-            self._append_stream = True
 
     async def _alive(self, environment: BaseEnvironment) -> bool:
         try:
@@ -229,21 +205,70 @@ class MetisV1(ClaudeCode):
         except Exception as e:
             self.logger.debug(f"Could not stop Claude Code: {e}")
 
-    async def _read_new_stream(
+    def _next_round(self) -> tuple[str, Path]:
+        """A new round file: its sandbox path (collected with the agent logs)
+        and the matching host path."""
+        self._round_counter += 1
+        name = f"{self._round_counter:03d}.jsonl"
+        remote = (self.environment_logs_dir / "metis" / "rounds" / name).as_posix()
+        self._run_rounds.append(remote)
+        return remote, Path(self.logs_dir) / "metis" / "rounds" / name
+
+    def _mounted(self, environment: BaseEnvironment) -> bool:
+        return environment.is_path_mounted(
+            self.environment_logs_dir, Path(self.logs_dir)
+        )
+
+    async def _collect_round(
         self, environment: BaseEnvironment
-    ) -> tuple[list[str], int]:
-        """The stream lines written since the last read, and the number of
-        the first of them in the whole stream file."""
-        local = Path(self.logs_dir) / "claude-code.txt"
-        if not environment.is_path_mounted(self.environment_logs_dir, self.logs_dir):
-            local = self._host_dir / "stream.txt"
+    ) -> tuple[str, list[str]]:
+        """Move the stream Claude Code just wrote into a file of its own and
+        read it. Each round therefore starts from no stream file, whether
+        Harbor appends to it or overwrites it. Runs as the agent user, so the
+        files keep the owner Claude Code writes them as."""
+        remote, local = self._next_round()
+        stream = shlex.quote(self.sandbox_stream)
+        await self.exec_as_agent(
+            environment,
+            f"mkdir -p {shlex.quote(str(Path(remote).parent))} && "
+            f"if [ -f {stream} ]; then mv {stream} {shlex.quote(remote)}; "
+            f"else : > {shlex.quote(remote)}; fi",
+        )
+        if not self._mounted(environment):
             local.parent.mkdir(parents=True, exist_ok=True)
-            await environment.download_file(self._stream_path, local)
-        lines = local.read_text(errors="replace").splitlines()
-        first = self._stream_lines_seen + 1
-        new = lines[self._stream_lines_seen :]
-        self._stream_lines_seen = len(lines)
-        return new, first
+            await environment.download_file(remote, local)
+        return remote, local.read_text(errors="replace").splitlines()
+
+    async def _join_rounds(self, environment: BaseEnvironment) -> None:
+        """Put this run's rounds back into Harbor's stream file, in order and
+        each ending in a newline, so Harbor's own reading of it after the run
+        sees the whole run. On a mounted log dir this is done on the host, so
+        it works even when the sandbox has died."""
+        if not self._run_rounds:
+            return
+        if self._mounted(environment):
+            names = [Path(r).name for r in self._run_rounds]
+            folder = Path(self.logs_dir) / "metis" / "rounds"
+            parts = []
+            for name in names:
+                text = (
+                    (folder / name).read_text(errors="replace")
+                    if (folder / name).exists()
+                    else ""
+                )
+                parts.append(text if not text or text.endswith("\n") else text + "\n")
+            (Path(self.logs_dir) / "claude-code.txt").write_text("".join(parts))
+            return
+        files = " ".join(shlex.quote(r) for r in self._run_rounds)
+        try:
+            await self.exec_as_agent(
+                environment,
+                f'for f in {files}; do [ -f "$f" ] || continue; cat "$f"; '
+                f'if [ -n "$(tail -c1 "$f")" ]; then echo; fi; done '
+                f"> {shlex.quote(self.sandbox_stream)}",
+            )
+        except Exception as e:
+            self.logger.warning(f"Could not join the round streams: {e}")
 
     async def _put_text(
         self, environment: BaseEnvironment, name: str, text: str, remote: str
@@ -326,10 +351,15 @@ class MetisV1(ClaudeCode):
         timeout: float,
     ) -> Outcome:
         started, end_reason, error = now_iso(), "model_stopped", None
+        resume = kind in ("resume", "wrap_up")
         try:
             await asyncio.wait_for(
-                self._claude(
-                    prompt, environment, context, resume=kind in ("resume", "wrap_up")
+                self.run_claude_code(
+                    prompt,
+                    environment,
+                    context,
+                    resume_session=self._session_id if resume else None,
+                    templated=kind == "first",
                 ),
                 timeout=timeout,
             )
@@ -342,9 +372,9 @@ class MetisV1(ClaudeCode):
                 "provider_error" if type(e).__name__ in PROVIDER_ERRORS else "crashed"
             )
         lines: list[str] = []
-        first = self._stream_lines_seen + 1
+        round_path: str | None = None
         try:
-            lines, first = await self._read_new_stream(environment)
+            round_path, lines = await self._collect_round(environment)
         except Exception as e:
             if not await self._alive(environment):
                 return Outcome(
@@ -352,24 +382,40 @@ class MetisV1(ClaudeCode):
                 )
             self.logger.warning(f"Could not read the session stream: {e}")
         info = parse_session(lines)
+        if (
+            end_reason == "model_stopped"
+            and info.result is None
+            and info.assistant_messages == 0
+        ):
+            # No readable output is not the same as a model that did nothing.
+            end_reason = "no_data"
+            self._rounds_without_data += 1
         if info.hit_turn_limit:
             # Claude Code exits non-zero at its turn limit; that is a normal
             # stop, not a failure.
             end_reason, error = "model_stopped", None
         elif end_reason == "model_stopped" and info.errored:
             end_reason = "crashed"
-        if end_reason in ("provider_error", "crashed") and not await self._alive(
-            environment
-        ):
+        if end_reason in (
+            "provider_error",
+            "crashed",
+            "no_data",
+        ) and not await self._alive(environment):
             end_reason = "sandbox_dead"
         if info.session_id:
-            # A session stopped by the clock never reports its id to Harbor.
-            self._resume_session_id = info.session_id
+            self._session_id = info.session_id
+        elif not resume:
+            # A new conversation that never reported its id: there is nothing
+            # known to continue, so the next round starts fresh rather than
+            # continuing whichever conversation happens to be newest.
+            self._session_id = None
         if info.cost_usd is not None:
             self._costs[info.session_id] = info.cost_usd
         self._cost_estimate += estimate_cost(info.usage, self.model_name) or 0.0
         self._models.update(info.models)
-        return Outcome(end_reason, info, started, now_iso(), lines, first, error)
+        return Outcome(
+            end_reason, info, started, now_iso(), lines, 1, error, round_path
+        )
 
     async def _record(
         self, index: int, kind: str, outcome: Outcome, environment: BaseEnvironment
@@ -403,7 +449,7 @@ class MetisV1(ClaudeCode):
                 same_as=snapshot.same_as if snapshot else None,
             ),
             transcript=TranscriptRef(
-                path=self._stream_path,
+                path=outcome.round_path or self.sandbox_stream,
                 lines=[
                     outcome.first_line,
                     outcome.first_line + max(0, len(outcome.lines) - 1),
@@ -448,6 +494,14 @@ class MetisV1(ClaudeCode):
         started = self._clock()
         hard_stop = started + lim.time_budget_sec - lim.finalize_reserve_sec
         task_prompt = self.render_instruction(instruction)
+        self._run_rounds = []
+        if self._round_counter:
+            # A later run in the same trial: the stream file holds the join of
+            # the earlier run's rounds, which are kept in their own files.
+            # Clear it so it cannot leak into this run's first round.
+            await self.exec_as_agent(
+                environment, f"rm -f {shlex.quote(self.sandbox_stream)}"
+            )
         await self._setup(environment)
 
         kind, prompt = "first", instruction
@@ -460,7 +514,11 @@ class MetisV1(ClaudeCode):
                 break
             index += 1
             outcome = await self._session(
-                kind, prompt, environment, context, timeout=left - lim.wrap_up_sec
+                kind,
+                prompt,
+                environment,
+                context,
+                timeout=left - lim.wrap_up_sec,
             )
             if outcome.end_reason == "sandbox_dead":
                 self._log(
@@ -481,7 +539,7 @@ class MetisV1(ClaudeCode):
                 stop = "time_up"
                 break
 
-            if outcome.end_reason in ("provider_error", "crashed"):
+            if outcome.end_reason in ("provider_error", "crashed", "no_data"):
                 failures += 1
                 if failures > lim.max_retries:
                     stop = outcome.end_reason
@@ -489,7 +547,7 @@ class MetisV1(ClaudeCode):
                 await self._sleep(lim.retry_backoff_sec * failures)
                 # A second crash in a row, or no session to resume: start over
                 # from the files and the journal.
-                recover = self._resume_session_id is None or (
+                recover = self._session_id is None or (
                     outcome.end_reason == "crashed" and failures >= 2
                 )
                 kind = "fresh" if recover else "resume"
@@ -505,7 +563,7 @@ class MetisV1(ClaudeCode):
                     break
                 streak = self._journal.stale_streak()
                 fresh = streak > 0 and streak % lim.stale_sessions_for_fresh == 0
-                kind = "fresh" if fresh or self._resume_session_id is None else "resume"
+                kind = "fresh" if fresh or self._session_id is None else "resume"
 
             left = hard_stop - self._clock()
             fields = self._fields(
@@ -517,6 +575,7 @@ class MetisV1(ClaudeCode):
                 "fresh" if kind == "fresh" else "continue"
             ).format(**fields)
 
+        await self._join_rounds(environment)
         # If the sandbox is gone, Harbor cannot fetch the deliverable itself:
         # hand it the newest host snapshot instead.
         placed: list[Path] = []
@@ -533,6 +592,7 @@ class MetisV1(ClaudeCode):
             "models": dict(self._models),
             "mixed_models": len(self._models) > 1,
             "newest_snapshot": newest.index if newest else None,
+            "rounds_without_data": self._rounds_without_data,
             "graded_from_host_copy": [str(p) for p in placed],
         }
         self._log({"final": summary})
@@ -545,7 +605,7 @@ class MetisV1(ClaudeCode):
         """The clock ran out mid-session: one short turn to leave the best
         version in place, then a last snapshot."""
         lim = self.metis.limits
-        if self._resume_session_id is None:
+        if self._session_id is None:
             return
         prompt = self.metis.template("wrap_up").format(
             **self._fields(wrap_up=fmt_duration(lim.wrap_up_sec))

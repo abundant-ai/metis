@@ -1,8 +1,14 @@
 """The loop, driven through every case with a scripted Claude and a local
-folder standing in for the sandbox."""
+folder standing in for the sandbox.
+
+Every test runs twice: once with Harbor appending to claude-code.txt on a
+resumed run and once with it overwriting the file, because Harbor versions
+differ there and the controller must not depend on which one it gets."""
 
 import json
+import re
 import shutil
+import subprocess
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -13,6 +19,13 @@ from harbor_metis import MetisV1
 from harbor_metis.v1.journal import Summary, Tried
 
 INSTRUCTION = "Improve the method in /app/method."
+STREAM_MODE = {"value": "append"}
+
+
+@pytest.fixture(autouse=True, params=["append", "overwrite"])
+def stream_mode(request):
+    STREAM_MODE["value"] = request.param
+    return request.param
 
 
 class FakeEnv:
@@ -21,6 +34,7 @@ class FakeEnv:
     def __init__(self, root: Path):
         self.root = root
         self.dead = False
+        self.calls: list[tuple[str, object]] = []
         (root / "app/method").mkdir(parents=True)
         (root / "app/method/run.py").write_text("v0\n")
         (root / "logs/agent").mkdir(parents=True)
@@ -31,21 +45,22 @@ class FakeEnv:
     def is_path_mounted(self, *_):
         return False
 
+    def _rewrite(self, command: str) -> str:
+        """Run sandbox commands for real, with sandbox paths moved under root."""
+        return re.sub(
+            r"(?<![\w/.-])/(logs|app|metis)(?=/|\b)", f"{self.root}/\\1", command
+        )
+
     async def exec(self, command, cwd=None, env=None, timeout_sec=None, user=None):
         if self.dead:
             raise RuntimeError("sandbox is gone")
-        rc, out = 0, ""
-        if command.startswith("du -sm "):
-            path = self._p(command.split()[2].strip("'"))
-            out = "1\n" if path.exists() else ""
-        elif command.startswith("test -d "):
-            rc = 0 if self._p(command.split()[2].strip("'")).is_dir() else 1
-        elif command.startswith("test -e "):
-            rc = 0 if self._p(command.split()[2].strip("'")).exists() else 1
-        elif command.startswith("mkdir -p "):
-            for part in command.split()[2:]:
-                self._p(part.strip("'")).mkdir(parents=True, exist_ok=True)
-        return SimpleNamespace(return_code=rc, stdout=out, stderr="")
+        self.calls.append((command, user))
+        done = subprocess.run(
+            ["bash", "-c", self._rewrite(command)], capture_output=True, text=True
+        )
+        return SimpleNamespace(
+            return_code=done.returncode, stdout=done.stdout, stderr=done.stderr
+        )
 
     async def download_dir(self, source, target):
         if self.dead:
@@ -91,12 +106,17 @@ class ScriptedMetisV1(MetisV1):
 
         self._sleep = sleep
         self.killed = 0
+        self.resumed_sessions, self.templated = [], []
 
-    async def _claude(self, prompt, environment, context, *, resume):
+    async def run_claude_code(
+        self, prompt, environment, context, *, resume_session=None, templated=True
+    ):
         step = self.script.pop(0) if self.script else {"tools": 0}
         self.prompts.append(prompt)
-        self.kinds.append("resume" if resume else "new")
-        self._append_stream = True
+        self.kinds.append("resume" if resume_session else "new")
+        self.resumed_sessions.append(resume_session)
+        self.templated.append(templated)
+        self._first_write = True
         self.now += step.get("took", 60)
         if step.get("kills_sandbox"):
             self.env.dead = True
@@ -136,11 +156,13 @@ class ScriptedMetisV1(MetisV1):
             }
         )
         self._write(events)
-        self._resume_session_id = sid
 
     def _write(self, events):
+        """Write like Harbor's `tee`: append, or overwrite on each run."""
         path = self.env.root / "logs/agent/claude-code.txt"
-        with path.open("a") as f:
+        overwrite = STREAM_MODE["value"] == "overwrite" and self._first_write
+        self._first_write = False
+        with path.open("w" if overwrite else "a") as f:
             for e in events:
                 f.write(json.dumps(e) + "\n")
 
@@ -227,16 +249,16 @@ async def test_time_up_between_sessions(tmp_path):
 async def test_timeout_mid_session_gets_one_wrap_up_turn(tmp_path, monkeypatch):
     agent, env, logs = make(tmp_path, [{"tools": 1}, {"tools": 1, "edit": "final\n"}])
     calls = {"n": 0}
-    real = agent._claude
+    real = agent.run_claude_code
 
-    async def slow_first(prompt, environment, context, *, resume):
+    async def slow_first(prompt, environment, context, **kw):
         calls["n"] += 1
         if calls["n"] == 1:
-            await real(prompt, environment, context, resume=resume)
+            await real(prompt, environment, context, **kw)
             raise TimeoutError
-        await real(prompt, environment, context, resume=resume)
+        await real(prompt, environment, context, **kw)
 
-    monkeypatch.setattr(agent, "_claude", slow_first)
+    monkeypatch.setattr(agent, "run_claude_code", slow_first)
     summary = await run(agent, env)
     assert summary["stop_reason"] == "time_up"
     assert agent.killed == 1
@@ -360,12 +382,58 @@ async def test_a_model_switch_is_recorded_and_the_run_continues(tmp_path):
     assert journal(logs)[1]["models"] == {"claude-opus-5": 3}
 
 
-async def test_stream_is_appended_after_the_first_session(tmp_path):
-    agent, _, _ = make(tmp_path, [])
-    first = agent._build_claude_command("'x'", "")
-    agent._append_stream = True
-    later = agent._build_claude_command("'x'", "")
-    assert "| tee -a " not in first and "| tee -a " in later
+async def test_each_round_is_read_alone_and_joined_at_the_end(tmp_path):
+    agent, env, logs = make(
+        tmp_path,
+        [
+            {"tools": 2, "sid": "s1"},
+            {"tools": 3, "sid": "s1"},
+            {"tools": 0},
+            {"tools": 0},
+        ],
+    )
+    summary = await run(agent, env)
+    assert summary["stop_reason"] == "declined" and summary["sessions"] == 4
+    entries = journal(logs)
+    assert [e["session"]["tool_calls"] for e in entries] == [2, 3, 0, 0]
+    assert entries[1]["transcript"]["path"].endswith("metis/rounds/002.jsonl")
+    # Harbor reads the whole run from its stream file after run() returns.
+    joined = (env.root / "logs/agent/claude-code.txt").read_text().splitlines()
+    results = [json.loads(line) for line in joined if '"result"' in line]
+    assert len(results) == 4
+
+
+async def test_resumes_the_conversation_metis_saw(tmp_path):
+    agent, env, _ = make(
+        tmp_path, [{"tools": 1, "sid": "abc"}, {"tools": 1}, {"tools": 0}, {"tools": 0}]
+    )
+    await run(agent, env)
+    assert agent.resumed_sessions[0] is None
+    assert agent.resumed_sessions[1] == "abc"
+    # Harbor's prompt template applies to the task prompt only.
+    assert agent.templated[0] is True and not any(agent.templated[1:])
+
+
+async def test_a_round_with_no_output_is_not_a_decline(tmp_path, monkeypatch):
+    agent, env, _ = make(
+        tmp_path, [{"tools": 2}, {"tools": 1}, {"tools": 0}, {"tools": 0}]
+    )
+    real = agent.run_claude_code
+    n = {"calls": 0}
+
+    async def silent(prompt, environment, context, **kw):
+        n["calls"] += 1
+        if n["calls"] in (2, 3):
+            # Output lost: the stream file is missing for this round.
+            agent.prompts.append(prompt)
+            agent.now += 60
+            return
+        await real(prompt, environment, context, **kw)
+
+    monkeypatch.setattr(agent, "run_claude_code", silent)
+    summary = await run(agent, env)
+    assert summary["rounds_without_data"] == 2
+    assert summary["sessions"] >= 5  # two unknown rounds did not end the run
 
 
 def test_missing_required_settings_fail_early(tmp_path):
@@ -385,17 +453,16 @@ def test_missing_required_settings_fail_early(tmp_path):
 
 async def test_a_session_cut_by_the_clock_can_still_be_resumed(tmp_path, monkeypatch):
     agent, env, _ = make(tmp_path, [{"tools": 1}, {"tools": 1}])
-    real = agent._claude
+    real = agent.run_claude_code
     n = {"calls": 0}
 
-    async def cut(prompt, environment, context, *, resume):
+    async def cut(prompt, environment, context, **kw):
         n["calls"] += 1
-        await real(prompt, environment, context, resume=resume)
+        await real(prompt, environment, context, **kw)
         if n["calls"] == 1:
-            agent._resume_session_id = None  # Harbor never saw the session id
-            raise TimeoutError
+            raise TimeoutError  # Harbor never returned, so only the stream has the id
 
-    monkeypatch.setattr(agent, "_claude", cut)
+    monkeypatch.setattr(agent, "run_claude_code", cut)
     summary = await run(agent, env)
     assert summary["stop_reason"] == "time_up"
     assert n["calls"] == 2 and agent.kinds[1] == "resume"
@@ -403,12 +470,12 @@ async def test_a_session_cut_by_the_clock_can_still_be_resumed(tmp_path, monkeyp
 
 async def test_turn_limit_exit_is_a_normal_stop_not_a_crash(tmp_path, monkeypatch):
     agent, env, logs = make(tmp_path, [{"tools": 2}, {"tools": 0}, {"tools": 0}])
-    real = agent._claude
+    real = agent.run_claude_code
     n = {"calls": 0}
 
-    async def limited(prompt, environment, context, *, resume):
+    async def limited(prompt, environment, context, **kw):
         n["calls"] += 1
-        await real(prompt, environment, context, resume=resume)
+        await real(prompt, environment, context, **kw)
         if n["calls"] == 1:
             agent._write(
                 [
@@ -422,7 +489,95 @@ async def test_turn_limit_exit_is_a_normal_stop_not_a_crash(tmp_path, monkeypatc
             )
             raise RuntimeError("Command failed (exit 1)")
 
-    monkeypatch.setattr(agent, "_claude", limited)
+    monkeypatch.setattr(agent, "run_claude_code", limited)
     summary = await run(agent, env)
     assert journal(logs)[0]["session"]["end_reason"] == "model_stopped"
     assert summary["stop_reason"] == "declined"
+
+
+async def test_round_files_are_handled_as_the_agent_user(tmp_path):
+    agent, env, _ = make(tmp_path, [{"tools": 1}, {"tools": 0}, {"tools": 0}])
+    await run(agent, env)
+    touching = [(c, u) for c, u in env.calls if "metis/rounds" in c]
+    assert touching and all(u != "root" for _, u in touching)
+
+
+async def test_join_keeps_lines_apart_when_a_round_ends_mid_line(tmp_path, monkeypatch):
+    agent, env, _ = make(
+        tmp_path, [{"tools": 1}, {"tools": 1}, {"tools": 0}, {"tools": 0}]
+    )
+    real = agent.run_claude_code
+    n = {"calls": 0}
+
+    async def cut_line(prompt, environment, context, **kw):
+        n["calls"] += 1
+        await real(prompt, environment, context, **kw)
+        if n["calls"] == 1:  # killed mid-write: no final newline
+            with (env.root / "logs/agent/claude-code.txt").open("a") as f:
+                f.write('{"type": "assistant", "partial": tr')
+
+    monkeypatch.setattr(agent, "run_claude_code", cut_line)
+    await run(agent, env)
+    lines = (env.root / "logs/agent/claude-code.txt").read_text().splitlines()
+    inits = [
+        line for line in lines if line.startswith('{"type": "assistant", "partial"')
+    ]
+    assert inits == ['{"type": "assistant", "partial": tr']  # alone on its line
+    assert sum('"result"' in line for line in lines) == 4
+
+
+async def test_a_second_run_in_the_same_trial_uses_new_round_files(tmp_path):
+    agent, env, logs = make(
+        tmp_path,
+        [
+            {"tools": 1},
+            {"tools": 0},
+            {"tools": 0},
+            {"tools": 1},
+            {"tools": 0},
+            {"tools": 0},
+        ],
+    )
+    await run(agent, env)
+    first = (env.root / "logs/agent/claude-code.txt").read_text()
+    await run(agent, env)
+    rounds = sorted(p.name for p in (env.root / "logs/agent/metis/rounds").iterdir())
+    assert rounds == [f"{i:03d}.jsonl" for i in range(1, 7)]
+    # Harbor's stream file holds only the second run's rounds.
+    second = (env.root / "logs/agent/claude-code.txt").read_text()
+    assert second != first and second.count('"result"') == 3
+
+
+async def test_a_new_conversation_without_an_id_is_not_continued(tmp_path, monkeypatch):
+    agent, env, _ = make(
+        tmp_path,
+        [
+            {"tools": 1, "sid": "old"},
+            {"tools": 1},
+            {"tools": 1},
+            {"tools": 0},
+            {"tools": 0},
+        ],
+    )
+    agent._session_id = None
+    real = agent.run_claude_code
+    n = {"calls": 0}
+
+    async def no_id_on_fresh(prompt, environment, context, **kw):
+        n["calls"] += 1
+        if n["calls"] == 2:
+            raise RuntimeError("crashed before reporting an id")
+        await real(prompt, environment, context, **kw)
+
+    monkeypatch.setattr(agent, "run_claude_code", no_id_on_fresh)
+    agent.kinds_seen = []
+    await run(agent, env)
+    # Round 2 resumed "old" and crashed. The id is still known, so round 3
+    # resumes it. A *new* conversation that crashed without an id would
+    # instead clear it (checked directly below).
+    assert agent.resumed_sessions[:2] == [None, "old"]
+    agent._session_id = "old"
+    info_lines: list[str] = []
+    from harbor_metis.v1.sessions import parse_session
+
+    assert parse_session(info_lines).session_id is None

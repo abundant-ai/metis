@@ -53,13 +53,27 @@ In an override, a mapping is merged key by key and `null` removes a default mapp
 
 ```
 src/harbor_metis/
+  base.py          the only place Metis touches Harbor (see below)
   common.py        options, settings layering, path checks, resolved.json
   v1/              agent.py (the controller), journal, sessions, snapshots,
                    settings, defaults.yaml, templates/
   v2/              agent.py, settings, defaults.yaml, prompts/,
                    tools/metis_tool.py (runs in the sandbox)
-tests/             test_common.py, v1/, v2/
+tests/             test_common.py, test_harbor.py, v1/, v2/
 ```
+
+## Harbor versions
+
+Oddish's workers and local runs have used different Harbor versions, and their Claude Code agents differ inside: how the command line is built, whether `claude-code.txt` is appended to or overwritten on a resumed run, and how the conversation to resume is named. Metis uses only what every supported version has (see [`base.py`](src/harbor_metis/base.py)):
+
+- extra Claude Code flags go through `build_cli_flags()`,
+- metis-v1 moves each round's output into its own file (`agent/metis/rounds/NNN.jsonl`) and joins them back into `claude-code.txt` at the end, so it never depends on append or overwrite,
+- metis-v1 tracks the conversation to resume itself,
+- a round with no readable output counts as unknown, not as a model that did nothing,
+- metis-v2 checks after the run that its subagents reached Claude Code and reports it as `metis.health`,
+- every trial records the Harbor build in `agent/metis/resolved.json`.
+
+The tests run against both Harbor versions in CI. `tests/test_harbor.py` checks the flags in the command Harbor's own `run()` sends.
 
 ## Results so far
 

@@ -1,0 +1,25 @@
+name: tests
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        harbor:
+          # The Harbor Oddish's workers run (oddish/src/oddish/harbor-pin.toml), as locked.
+          - locked
+          # abundant-ai/harbor-mainline, which local `harbor run` has used.
+          - "harbor @ git+https://github.com/abundant-ai/harbor-mainline@10e29ef6d3c4c5714ad2a8f09a221c4a1c209a9d"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+      - run: uv sync --locked
+      - if: matrix.harbor != 'locked'
+        run: uv pip install "${{ matrix.harbor }}"
+      - run: uv run --no-sync ruff check src tests
+      - run: uv run --no-sync pytest -q

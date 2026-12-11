@@ -65,8 +65,7 @@ def test_subagents_are_passed_to_claude_code(tmp_path):
     )
     assert "Do not run `snapshot`" in digger and "quick check" in digger
     assert "$" not in digger
-    command = agent._build_claude_command("'task'", "")
-    assert "--agents '" in command and "--print" in command
+    assert agent.extra_cli_flags()[0] == "--agents"
 
 
 def test_what_the_trial_ran_with_is_saved(tmp_path):
@@ -86,7 +85,7 @@ def test_settings_layers_and_removal(tmp_path):
     assert set(agent._agents) == {"explorer"}
     assert agent.layout.snapshots_dir == "/work/lp/snapshots"
     none = make(tmp_path, metis={"subagents": None})
-    assert "--agents" not in none._build_claude_command("'task'", "")
+    assert none.extra_cli_flags() == []
 
 
 def test_a_prompt_next_to_the_settings_file_is_used(tmp_path):

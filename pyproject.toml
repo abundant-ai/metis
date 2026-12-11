@@ -27,9 +27,11 @@ build-backend = "hatchling.build"
 [tool.hatch.build.targets.wheel]
 packages = ["src/harbor_metis"]
 
-# The Harbor that Oddish runs (abundant-ai/harbor-mainline pin).
+# Tests run against the Harbor that Oddish's workers use
+# (oddish/src/oddish/harbor-pin.toml). CI also runs them against
+# abundant-ai/harbor-mainline, which local `harbor run` used before.
 [tool.uv.sources]
-harbor = { git = "https://github.com/abundant-ai/harbor-mainline", rev = "10e29ef6d3c4c5714ad2a8f09a221c4a1c209a9d" }
+harbor = { git = "https://github.com/harbor-framework/harbor", rev = "39c2219a41b3caa7a689cef1882263b5a93ae93f" }
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

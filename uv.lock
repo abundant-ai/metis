@@ -1223,12 +1223,11 @@ wheels = [
 [[package]]
 name = "harbor"
 version = "0.27.0"
-source = { git = "https://github.com/abundant-ai/harbor-mainline?rev=10e29ef6d3c4c5714ad2a8f09a221c4a1c209a9d#10e29ef6d3c4c5714ad2a8f09a221c4a1c209a9d" }
+source = { git = "https://github.com/harbor-framework/harbor?rev=39c2219a41b3caa7a689cef1882263b5a93ae93f#39c2219a41b3caa7a689cef1882263b5a93ae93f" }
 dependencies = [
     { name = "certifi" },
     { name = "cryptography" },
     { name = "dirhash" },
-    { name = "dockerfile-parse" },
     { name = "fastapi" },
     { name = "fastmcp" },
     { name = "filelock" },
@@ -1241,7 +1240,6 @@ dependencies = [
     { name = "pathspec" },
     { name = "platformdirs" },
     { name = "pydantic" },
-    { name = "pyjwt" },
     { name = "python-dotenv" },
     { name = "pyyaml" },
     { name = "requests" },
@@ -1305,7 +1303,7 @@ dev = [
 
 [package.metadata]
 requires-dist = [
-    { name = "harbor", git = "https://github.com/abundant-ai/harbor-mainline?rev=10e29ef6d3c4c5714ad2a8f09a221c4a1c209a9d" },
+    { name = "harbor", git = "https://github.com/harbor-framework/harbor?rev=39c2219a41b3caa7a689cef1882263b5a93ae93f" },
     { name = "litellm", specifier = ">=1.97.0,<2" },
     { name = "pydantic", specifier = ">=2.11.7,<3" },
     { name = "pyyaml", specifier = ">=6" },
@@ -1313,7 +1311,7 @@ requires-dist = [
 
 [package.metadata.requires-dev]
 dev = [
-    { name = "harbor", extras = ["daytona", "modal"], git = "https://github.com/abundant-ai/harbor-mainline?rev=10e29ef6d3c4c5714ad2a8f09a221c4a1c209a9d" },
+    { name = "harbor", extras = ["daytona", "modal"], git = "https://github.com/harbor-framework/harbor?rev=39c2219a41b3caa7a689cef1882263b5a93ae93f" },
     { name = "pytest", specifier = ">=8.4.2" },
     { name = "pytest-asyncio", specifier = ">=1.2" },
     { name = "ruff", specifier = ">=0.12" },
