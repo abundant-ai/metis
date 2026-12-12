@@ -20,7 +20,7 @@ from harbor.environments.base import BaseEnvironment
 from harbor.models.agent.context import AgentContext
 
 from harbor_metis.base import MetisClaudeCode, harbor_build
-from harbor_metis.common import save_resolved
+from harbor_metis.common import fill, save_resolved
 from harbor_metis.v1.journal import (
     Entry,
     Journal,
@@ -28,7 +28,7 @@ from harbor_metis.v1.journal import (
     SnapshotRef,
     Summary,
     TranscriptRef,
-    summarize,
+    parse_summary,
 )
 from harbor_metis.v1.sessions import SessionInfo, digest, estimate_cost, parse_session
 from harbor_metis.v1.settings import load_settings
@@ -50,6 +50,41 @@ PROVIDER_ERRORS = frozenset(
         "NetworkConnectionError",
     }
 )
+
+
+# Stops every Claude Code process in the sandbox without pkill, which slim
+# images lack. A process matches only when one of its own arguments is the
+# claude executable (or its npm cli.js) and another is exactly the stream
+# output flag, so shells that merely mention them are left alone, and this
+# script never matches itself. Exits 1 if a process survived SIGKILL.
+KILL_CLAUDE = r"""
+a='--output-format'; b='=stream-json'
+sig=TERM
+for attempt in 1 2 3; do
+  found=
+  for d in /proc/[0-9]*; do
+    pid=${d#/proc/}
+    [ "$pid" = "$$" ] && continue
+    args=$(tr '\000' '\n' < "$d/cmdline" 2>/dev/null) || continue
+    is_claude=; has_flag=
+    while IFS= read -r arg; do
+      [ "$arg" = "$a$b" ] && has_flag=1
+      case "$arg" in
+        claude|*/claude|*/claude-code/cli.js) is_claude=1 ;;
+      esac
+    done <<EOF
+$args
+EOF
+    if [ -n "$is_claude" ] && [ -n "$has_flag" ]; then
+      kill -$sig "$pid" 2>/dev/null && found=1
+    fi
+  done
+  [ -z "$found" ] && exit 0
+  sleep 3
+  sig=KILL
+done
+exit 1
+"""
 
 
 def fmt_duration(seconds: float) -> str:
@@ -114,6 +149,7 @@ class MetisV1(MetisClaudeCode):
             paths.deliverables,
             self.metis.limits.max_snapshot_mb,
             self.logger,
+            max_total_mb=self.metis.limits.max_total_snapshot_mb,
         )
         # The conversation to continue. Metis tracks it itself rather than
         # relying on Harbor, whose versions handle it differently.
@@ -123,6 +159,8 @@ class MetisV1(MetisClaudeCode):
         # same trial (a multi-step task) never reuses a file name.
         self._round_counter = 0
         self._run_rounds: list[str] = []
+        self._journal_runs = 0
+        self._hard_stop = float("inf")
         # Claude Code's own running total per session id, and our estimate
         # from token usage summed over every session (always available).
         self._costs: dict[str | None, float] = {}
@@ -136,9 +174,7 @@ class MetisV1(MetisClaudeCode):
         window = self.metis.compaction.window_tokens or self._model_context_tokens()
         if window:
             # Compact only when the context is really about to overflow.
-            self._resolved_env_vars.setdefault(
-                "CLAUDE_CODE_AUTO_COMPACT_WINDOW", str(window)
-            )
+            self.set_claude_env("CLAUDE_CODE_AUTO_COMPACT_WINDOW", str(window))
 
     # ------------------------------------------------------------ small parts
 
@@ -192,18 +228,16 @@ class MetisV1(MetisClaudeCode):
             return False
 
     async def _kill_claude(self, environment: BaseEnvironment) -> None:
-        # The bracket keeps pkill from matching its own command line.
+        """Stop Claude Code after a timeout, so the next session never runs
+        alongside it."""
         try:
-            await asyncio.wait_for(
-                environment.exec(
-                    "pkill -TERM -f '[c]laude --verbose'; sleep 3; "
-                    "pkill -KILL -f '[c]laude --verbose'; true",
-                    user="root",
-                ),
-                timeout=60,
+            result = await asyncio.wait_for(
+                environment.exec(KILL_CLAUDE, user="root"), timeout=60
             )
+            if result.return_code != 0:
+                self.logger.error("Claude Code is still running after SIGKILL")
         except Exception as e:
-            self.logger.debug(f"Could not stop Claude Code: {e}")
+            self.logger.error(f"Could not stop Claude Code: {e}")
 
     def _next_round(self) -> tuple[str, Path]:
         """A new round file: its sandbox path (collected with the agent logs)
@@ -220,13 +254,17 @@ class MetisV1(MetisClaudeCode):
         )
 
     async def _collect_round(
-        self, environment: BaseEnvironment
+        self,
+        environment: BaseEnvironment,
+        remote: str | None = None,
+        local: Path | None = None,
     ) -> tuple[str, list[str]]:
         """Move the stream Claude Code just wrote into a file of its own and
         read it. Each round therefore starts from no stream file, whether
         Harbor appends to it or overwrites it. Runs as the agent user, so the
         files keep the owner Claude Code writes them as."""
-        remote, local = self._next_round()
+        if remote is None or local is None:
+            remote, local = self._next_round()
         stream = shlex.quote(self.sandbox_stream)
         await self.exec_as_agent(
             environment,
@@ -291,7 +329,7 @@ class MetisV1(MetisClaudeCode):
         await self._put_text(
             environment,
             "pointer.md",
-            self.metis.template("pointer").format(**self._fields()) + "\n",
+            fill(self.metis.template("pointer"), **self._fields()) + "\n",
             pointer_path,
         )
         await self._put_text(
@@ -330,15 +368,60 @@ class MetisV1(MetisClaudeCode):
                 f"{config_dir}/settings.json",
             )
 
-    async def _summarize(self, lines: list[str], first_line: int) -> Summary:
+    async def _summarize(
+        self,
+        lines: list[str],
+        first_line: int,
+        environment: BaseEnvironment,
+        context: AgentContext,
+    ) -> Summary:
+        """One journal entry, written by Claude Code in the sandbox.
+
+        It runs on the trial's own model, key, gateway and network policy,
+        so its cost is metered like the rest of the run. It can only read
+        files, keeps no session (so `--continue` still finds the work
+        conversation), and its stream is kept apart from the rounds.
+        """
         cfg = self.metis.summarizer
-        return await summarize(
-            model=cfg.model or self.model_name,
-            template=self.metis.template("summarizer"),
+        self._journal_runs += 1
+        name = f"{self._journal_runs:03d}"
+        prompt = fill(
+            self.metis.template("summarizer"),
+            previous=(self._journal.dump()[-20000:] if self._journal.entries else "")
+            or "(none)",
             transcript=digest(lines, first_line, cfg.max_chars),
-            previous=self._journal.dump()[-20000:] if self._journal.entries else "",
-            logger=self.logger,
         )
+        brief = f"{self._sandbox_dir}/journal-input/{name}.md"
+        await self._put_text(environment, f"journal-input/{name}.md", prompt, brief)
+        remote = (
+            self.environment_logs_dir / "metis" / "journal-runs" / f"{name}.jsonl"
+        ).as_posix()
+        local = Path(self.logs_dir) / "metis" / "journal-runs" / f"{name}.jsonl"
+        timeout = max(30.0, min(cfg.timeout_sec, self._hard_stop - self._clock()))
+        try:
+            await asyncio.wait_for(
+                self.run_claude_code(
+                    f"Read {brief}. It holds your instructions and one work "
+                    "session. Follow the instructions and reply with the JSON "
+                    "object only.",
+                    environment,
+                    context,
+                    templated=False,
+                    one_off_flags=["--no-session-persistence", "--tools", "Read"],
+                ),
+                timeout=timeout,
+            )
+        except TimeoutError:
+            await self._kill_claude(environment)
+            raise
+        finally:
+            _, out = await self._collect_round(environment, remote, local)
+            info = parse_session(out)
+            if info.cost_usd is not None:
+                self._costs[info.session_id or f"journal-{name}"] = info.cost_usd
+            self._cost_estimate += estimate_cost(info.usage, self.model_name) or 0.0
+        text = str((info.result or {}).get("result") or "")
+        return parse_summary(text)
 
     # --------------------------------------------------------------- sessions
 
@@ -418,7 +501,12 @@ class MetisV1(MetisClaudeCode):
         )
 
     async def _record(
-        self, index: int, kind: str, outcome: Outcome, environment: BaseEnvironment
+        self,
+        index: int,
+        kind: str,
+        outcome: Outcome,
+        environment: BaseEnvironment,
+        context: AgentContext,
     ) -> Snapshot | None:
         """Snapshot, journal entry and log row for one finished session."""
         snapshot: Snapshot | None = None
@@ -431,7 +519,9 @@ class MetisV1(MetisClaudeCode):
         summary, summary_error = Summary(), None
         if self.metis.summarizer.enabled and outcome.info.tool_calls > 0:
             try:
-                summary = await self._summarize(outcome.lines, outcome.first_line)
+                summary = await self._summarize(
+                    outcome.lines, outcome.first_line, environment, context
+                )
             except Exception as e:
                 summary_error = f"{type(e).__name__}: {e}"[:300]
         entry = Entry(
@@ -492,9 +582,35 @@ class MetisV1(MetisClaudeCode):
     ) -> None:
         lim = self.metis.limits
         started = self._clock()
-        hard_stop = started + lim.time_budget_sec - lim.finalize_reserve_sec
-        task_prompt = self.render_instruction(instruction)
+        self._hard_stop = started + lim.time_budget_sec - lim.finalize_reserve_sec
         self._run_rounds = []
+        state = {"sessions": 0}
+        try:
+            stop = await self._loop(instruction, environment, context, started, state)
+        except asyncio.CancelledError:
+            # Harbor cancelled the run (its own timeout). Keep the round that
+            # was cut short, put the rounds back together and write the
+            # summary, then let the cancellation through.
+            try:
+                await self._collect_round(environment)
+            except Exception as e:
+                self.logger.warning(f"Could not keep the last round: {e}")
+            await self._finish(environment, "cancelled", started, state["sessions"])
+            raise
+        await self._finish(environment, stop, started, state["sessions"])
+
+    async def _loop(
+        self,
+        instruction: str,
+        environment: BaseEnvironment,
+        context: AgentContext,
+        started: float,
+        state: dict[str, int],
+    ) -> str:
+        """Sessions until a stop condition. Returns the stop reason."""
+        lim = self.metis.limits
+        hard_stop = self._hard_stop
+        task_prompt = self.render_instruction(instruction)
         if self._round_counter:
             # A later run in the same trial: the stream file holds the join of
             # the earlier run's rounds, which are kept in their own files.
@@ -506,13 +622,12 @@ class MetisV1(MetisClaudeCode):
 
         kind, prompt = "first", instruction
         index = declines = failures = 0
-        stop: str | None = None
-        while stop is None:
+        while True:
             left = hard_stop - self._clock()
             if left <= lim.wrap_up_sec:
-                stop = "time_up"
-                break
+                return "time_up"
             index += 1
+            state["sessions"] = index
             outcome = await self._session(
                 kind,
                 prompt,
@@ -529,21 +644,19 @@ class MetisV1(MetisClaudeCode):
                         "error": outcome.error,
                     }
                 )
-                stop = "sandbox_dead"
-                break
-            await self._record(index, kind, outcome, environment)
+                return "sandbox_dead"
+            await self._record(index, kind, outcome, environment, context)
 
             if outcome.end_reason == "timed_out":
                 index += 1
+                state["sessions"] = index
                 await self._wrap_up(index, environment, context)
-                stop = "time_up"
-                break
+                return "time_up"
 
             if outcome.end_reason in ("provider_error", "crashed", "no_data"):
                 failures += 1
                 if failures > lim.max_retries:
-                    stop = outcome.end_reason
-                    break
+                    return outcome.end_reason
                 await self._sleep(lim.retry_backoff_sec * failures)
                 # A second crash in a row, or no session to resume: start over
                 # from the files and the journal.
@@ -556,28 +669,31 @@ class MetisV1(MetisClaudeCode):
                 declined = kind != "first" and outcome.info.tool_calls == 0
                 declines = declines + 1 if declined else 0
                 if declines >= lim.max_declines:
-                    stop = "declined"
-                    break
+                    return "declined"
                 if lim.cost_cap_usd is not None and self._cost() >= lim.cost_cap_usd:
-                    stop = "cost_cap"
-                    break
+                    return "cost_cap"
                 streak = self._journal.stale_streak()
                 fresh = streak > 0 and streak % lim.stale_sessions_for_fresh == 0
                 kind = "fresh" if fresh or self._session_id is None else "resume"
 
             left = hard_stop - self._clock()
-            fields = self._fields(
-                time_left=fmt_duration(left - lim.wrap_up_sec),
-                time_used=fmt_duration(self._clock() - started),
-                instruction=task_prompt,
+            prompt = fill(
+                self.metis.template("fresh" if kind == "fresh" else "continue"),
+                **self._fields(
+                    time_left=fmt_duration(left - lim.wrap_up_sec),
+                    time_used=fmt_duration(self._clock() - started),
+                    instruction=task_prompt,
+                ),
             )
-            prompt = self.metis.template(
-                "fresh" if kind == "fresh" else "continue"
-            ).format(**fields)
 
+    async def _finish(
+        self, environment: BaseEnvironment, stop: str, started: float, sessions: int
+    ) -> None:
+        """Rounds joined back for Harbor, the deliverable placed if the
+        sandbox died, and the run summary written."""
         await self._join_rounds(environment)
-        # If the sandbox is gone, Harbor cannot fetch the deliverable itself:
-        # hand it the newest host snapshot instead.
+        # If the sandbox is gone, Harbor cannot fetch the deliverable itself.
+        # Put the newest host snapshot where a separate verifier reads it.
         placed: list[Path] = []
         if stop == "sandbox_dead" or not await self._alive(environment):
             placed = self._snapshotter.place_for_grading(
@@ -586,14 +702,15 @@ class MetisV1(MetisClaudeCode):
         newest = self._snapshotter.newest
         summary = {
             "stop_reason": stop,
-            "sessions": index,
+            "sessions": sessions,
             "seconds": round(self._clock() - started),
             "cost_usd": self._cost(),
             "models": dict(self._models),
             "mixed_models": len(self._models) > 1,
             "newest_snapshot": newest.index if newest else None,
             "rounds_without_data": self._rounds_without_data,
-            "graded_from_host_copy": [str(p) for p in placed],
+            # Only read when the verifier runs in its own environment.
+            "host_copy_for_separate_verifier": [str(p) for p in placed],
         }
         self._log({"final": summary})
         (self._host_dir / "summary.json").write_text(json.dumps(summary, indent=2))
@@ -607,8 +724,9 @@ class MetisV1(MetisClaudeCode):
         lim = self.metis.limits
         if self._session_id is None:
             return
-        prompt = self.metis.template("wrap_up").format(
-            **self._fields(wrap_up=fmt_duration(lim.wrap_up_sec))
+        prompt = fill(
+            self.metis.template("wrap_up"),
+            **self._fields(wrap_up=fmt_duration(lim.wrap_up_sec)),
         )
         outcome = await self._session(
             "wrap_up", prompt, environment, context, timeout=lim.wrap_up_sec
@@ -618,4 +736,4 @@ class MetisV1(MetisClaudeCode):
                 {"session": index, "kind": "wrap_up", "end_reason": "sandbox_dead"}
             )
             return
-        await self._record(index, "wrap_up", outcome, environment)
+        await self._record(index, "wrap_up", outcome, environment, context)

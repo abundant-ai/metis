@@ -5,7 +5,7 @@ from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-from harbor_metis.common import check_paths, load_layers, read_file, split_paths
+from harbor_metis.common import check_paths, load_layers, prompt_text, split_paths
 
 PACKAGE_DIR = Path(__file__).resolve().parent
 
@@ -40,17 +40,17 @@ class Settings(_Strict):
 
     @staticmethod
     def read(path: str) -> str:
-        """The text of a prompt file."""
-        return read_file(path, PACKAGE_DIR)
+        """The text of a prompt: inline, or a file shipped in the package."""
+        return prompt_text(path, PACKAGE_DIR)
 
 
 def load_settings(
-    metis: str | Path | dict[str, Any] | None = None,
+    metis: dict[str, Any] | None = None,
     *,
     time_budget_sec: float | str | None = None,
     deliverables: list[str] | str | None = None,
 ) -> Settings:
-    """Defaults, then the `metis` file or mapping, then the direct kwargs.
+    """Defaults, then the `metis` mapping, then the direct kwargs.
     Raises ValueError with a readable message when the result does not make
     sense."""
     data = load_layers(PACKAGE_DIR / "defaults.yaml", metis)

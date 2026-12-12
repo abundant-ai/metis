@@ -11,12 +11,12 @@ Two Claude Code harnesses for long research tasks, as [Harbor](https://github.co
 
 1. Claude Code works on the task until it stops.
 2. The controller copies the deliverable folders to the host as a numbered snapshot.
-3. A summarizer reads that session's transcript and adds a structured entry to the journal: what was tried, the scores reported, and whether each was held-out.
+3. A short Claude Code run in the sandbox reads that session's transcript and writes a structured journal entry: what was tried, the scores reported, and whether each was held-out. It uses the trial's own key and route, has its own timeout, and its cost is counted. It runs without saving a session and with only the Read tool, so it never joins the work conversation.
 4. The controller stops when the time is up, when the model declines twice in a row, or at the cost cap. Otherwise it resumes the model with the time left and where the journal is.
 5. After two sessions with no better held-out result, the next session starts a fresh conversation from the files and the journal.
 6. If time runs out mid-session, the model gets one short turn to leave its best version in place.
 
-The newest snapshot is graded. Snapshots live on the host, so a dead sandbox is graded from the last one.
+The deliverable in the sandbox is graded. Snapshots live on the host and the oldest are removed past `max_total_snapshot_mb`. If the sandbox died, the newest snapshot is copied to the trial's artifacts, for a verifier that runs in its own environment.
 
 ## metis-v2
 
@@ -39,15 +39,15 @@ harbor run -p <task dir> -a harbor_metis:MetisV2 -m anthropic/claude-opus-5-5 \
   --ak deliverables=/app/method --ak time_budget_sec=72000
 ```
 
-On Oddish, submit agent `claude-code` with the import path above and the same kwargs, so Oddish's Claude Code handling applies.
+On Oddish, submit agent `claude-code` with the import path above. Oddish registers both classes as Claude Code, so its key, network and redaction handling apply. It fills `deliverables` from the task's artifacts and `time_budget_sec` from the agent timeout if they are not given.
 
 | Option | metis-v1 | metis-v2 |
 |---|---|---|
 | `deliverables` | required | required |
 | `time_budget_sec` | required | optional (the commands then do not mention time) |
-| `metis` | a YAML file or mapping that overrides [`v1/defaults.yaml`](src/harbor_metis/v1/defaults.yaml) | overrides [`v2/defaults.yaml`](src/harbor_metis/v2/defaults.yaml) |
+| `metis` | a mapping that overrides [`v1/defaults.yaml`](src/harbor_metis/v1/defaults.yaml) | a mapping that overrides [`v2/defaults.yaml`](src/harbor_metis/v2/defaults.yaml) |
 
-In an override, a mapping is merged key by key and `null` removes a default mapping (for example `subagents: {digger: null}`). Every trial writes the settings and prompts it ran with to `agent/metis/resolved.json`.
+Settings are never read from files on the machine running Harbor. A prompt or template value is either a file inside this package (such as `templates/continue.md`) or the text itself. In an override, a mapping is merged key by key and `null` removes a default mapping (for example `subagents: {digger: null}`). Every trial writes the settings and prompts it ran with to `agent/metis/resolved.json`.
 
 ## Layout
 
@@ -66,10 +66,12 @@ tests/             test_common.py, test_harbor.py, v1/, v2/
 
 Oddish's workers and local runs have used different Harbor versions, and their Claude Code agents differ inside: how the command line is built, whether `claude-code.txt` is appended to or overwritten on a resumed run, and how the conversation to resume is named. Metis uses only what every supported version has (see [`base.py`](src/harbor_metis/base.py)):
 
-- extra Claude Code flags go through `build_cli_flags()`,
+- extra Claude Code flags go through `build_cli_flags()`, and the few private Harbor attributes Metis sets are listed in `HARBOR_PRIVATE_ATTRIBUTES` and checked by a test,
 - metis-v1 moves each round's output into its own file (`agent/metis/rounds/NNN.jsonl`) and joins them back into `claude-code.txt` at the end, so it never depends on append or overwrite,
 - metis-v1 tracks the conversation to resume itself,
 - a round with no readable output counts as unknown, not as a model that did nothing,
+- Claude Code is stopped by a `/proc` scan, not `pkill`, which slim images lack,
+- if Harbor cancels the run, metis-v1 still joins the rounds and writes its summary,
 - metis-v2 checks after the run that its subagents reached Claude Code and reports it as `metis.health`,
 - every trial records the Harbor build in `agent/metis/resolved.json`.
 

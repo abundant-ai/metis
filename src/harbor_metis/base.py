@@ -9,11 +9,16 @@ supported version has:
 
 - `options_model`, for Metis's own options,
 - `build_cli_flags()`, for extra Claude Code flags,
-- `configure()`, `run()` with the `_resume` flag, `render_instruction()`,
+- `configure()`, `run()`, `render_instruction()`, `exec_as_agent()`,
 - `populate_context_post_run()`, for what Metis reports with the trial.
 
-Both agents subclass MetisClaudeCode. Nothing else in Metis imports from
-Harbor's agent internals.
+It also sets a few private attributes, listed in HARBOR_PRIVATE_ATTRIBUTES.
+tests/test_harbor.py checks that each still exists and still has the effect
+Metis relies on, so a Harbor upgrade that changes one fails the tests rather
+than a trial.
+
+Both agents subclass MetisClaudeCode. Nothing else in Metis touches Harbor's
+agent internals.
 """
 
 import json
@@ -28,6 +33,18 @@ from harbor_metis.common import MetisOptions
 
 # Where Harbor tees Claude Code's stream-json output, under the agent log dir.
 STREAM_FILE = "claude-code.txt"
+
+# Private ClaudeCode attributes Metis sets, and why. Every supported Harbor
+# has these.
+HARBOR_PRIVATE_ATTRIBUTES = {
+    "_resume": "run() continues the latest conversation when it is true",
+    "_prompt_template_path": "run() renders the prompt through it when set",
+    "_resolved_env_vars": "env passed to every Claude Code run",
+}
+# Set only on Harbor versions that have it: run() resumes this exact id.
+# Versions without it continue the latest conversation, which is the same one
+# here because runs are strictly one after another.
+HARBOR_OPTIONAL_RESUME_ID = "_resume_session_id"
 
 
 def harbor_build() -> dict[str, Any]:
@@ -71,11 +88,21 @@ class MetisClaudeCode(ClaudeCode):
     options_model = MetisOptions
     options: MetisOptions
 
+    def __init__(self, *args: Any, **kwargs: Any):
+        super().__init__(*args, **kwargs)
+        self._resumes_by_id = hasattr(self, HARBOR_OPTIONAL_RESUME_ID)
+        self._one_off_flags: list[str] = []
+
     # ------------------------------------------------------------ for agents
 
     def extra_cli_flags(self) -> list[str]:
         """Already shell-quoted flags to add to every Claude Code run."""
         return []
+
+    def set_claude_env(self, name: str, value: str) -> None:
+        """An environment variable for every Claude Code run, unless the
+        trial already sets it."""
+        self._resolved_env_vars.setdefault(name, value)
 
     def metis_report(self) -> dict[str, Any]:
         """What the agent adds to the trial's metadata under `metis`."""
@@ -98,6 +125,7 @@ class MetisClaudeCode(ClaudeCode):
         *,
         resume_session: str | None = None,
         templated: bool = True,
+        one_off_flags: list[str] | None = None,
     ) -> None:
         """One Claude Code run through Harbor's own run(), so auth, env,
         network policy and logging stay Harbor's.
@@ -107,25 +135,31 @@ class MetisClaudeCode(ClaudeCode):
         most recent one, which is the same conversation here because runs
         are strictly one after another. `templated=False` skips Harbor's
         prompt template, which belongs to the task prompt only.
+        `one_off_flags` (already shell-quoted) apply to this run only.
         """
         template = self._prompt_template_path
+        self._one_off_flags = list(one_off_flags or [])
         if not templated:
             self._prompt_template_path = None
         self._resume = resume_session is not None
-        self._resume_session_id = (
-            resume_session  # read by Harbor versions that resume by id
-        )
+        if self._resumes_by_id:
+            setattr(self, HARBOR_OPTIONAL_RESUME_ID, resume_session)
         try:
             await ClaudeCode.run(self, prompt, environment, context)
         finally:
             self._resume = False
             self._prompt_template_path = template
+            self._one_off_flags = []
 
     # ------------------------------------------------------- Harbor's hooks
 
     @override
     def build_cli_flags(self) -> str:
-        parts = [super().build_cli_flags(), *self.extra_cli_flags()]
+        parts = [
+            super().build_cli_flags(),
+            *self.extra_cli_flags(),
+            *self._one_off_flags,
+        ]
         return " ".join(part for part in parts if part)
 
     @override

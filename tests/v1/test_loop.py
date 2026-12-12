@@ -169,7 +169,7 @@ class ScriptedMetisV1(MetisV1):
     async def _kill_claude(self, environment):
         self.killed += 1
 
-    async def _summarize(self, lines, first_line):
+    async def _summarize(self, lines, first_line, environment, context):
         return Summary(tried=[Tried(what="something")], improved=self._improved)
 
 
@@ -341,7 +341,7 @@ async def test_dead_sandbox_is_graded_from_the_host_snapshot(tmp_path):
     assert summary["stop_reason"] == "sandbox_dead"
     placed = logs.parent / "artifacts/app/method/run.py"
     assert placed.read_text() == "good\n"
-    assert summary["graded_from_host_copy"]
+    assert summary["host_copy_for_separate_verifier"]
 
 
 async def test_cost_cap_stops_the_run(tmp_path):
@@ -581,3 +581,77 @@ async def test_a_new_conversation_without_an_id_is_not_continued(tmp_path, monke
     from harbor_metis.v1.sessions import parse_session
 
     assert parse_session(info_lines).session_id is None
+
+
+async def test_journal_entry_is_written_by_claude_code_in_the_sandbox(
+    tmp_path, monkeypatch
+):
+    agent, env, logs = make(
+        tmp_path, [{"tools": 2, "cost": 2.0}, {"tools": 0}, {"tools": 0}]
+    )
+    monkeypatch.setattr(ScriptedMetisV1, "_summarize", MetisV1._summarize)
+    real = agent.run_claude_code
+    journal_runs = []
+
+    async def run_or_journal(prompt, environment, context, **kw):
+        flags = kw.get("one_off_flags") or []
+        if "--no-session-persistence" not in flags:
+            return await real(prompt, environment, context, **kw)
+        journal_runs.append(
+            (prompt, flags, kw.get("resume_session"), kw.get("templated"))
+        )
+        brief = re.search(r"Read (\S+)\.", prompt).group(1)
+        assert (env.root / brief.lstrip("/")).read_text().count("[L") > 0
+        reply = '{"tried": [{"what": "rank z", "status": "kept"}], "untried_ideas": [], "improved": true}'
+        agent._first_write = True
+        agent._write(
+            [
+                {
+                    "type": "result",
+                    "session_id": "j1",
+                    "subtype": "success",
+                    "result": reply,
+                    "total_cost_usd": 0.25,
+                }
+            ]
+        )
+
+    monkeypatch.setattr(agent, "run_claude_code", run_or_journal)
+    summary = await run(agent, env)
+    assert len(journal_runs) == 1  # only the session with tool calls is summarised
+    _, flags, resume, templated = journal_runs[0]
+    assert flags == ["--no-session-persistence", "--tools", "Read"]
+    assert resume is None and templated is False
+    entry = journal(logs)[0]
+    assert entry["tried"][0]["what"] == "rank z" and entry["improved"] is True
+    # Claude Code reports a running total per conversation: the last one
+    # for the work conversation (s1), plus the journal run.
+    assert summary["cost_usd"] == pytest.approx(1.0 + 0.25)
+    # The journal run is kept apart from the work rounds.
+    joined = (env.root / "logs/agent/claude-code.txt").read_text()
+    assert '"j1"' not in joined
+    assert (env.root / "logs/agent/metis/journal-runs/001.jsonl").exists()
+
+
+async def test_harbor_cancelling_the_run_still_writes_the_summary(
+    tmp_path, monkeypatch
+):
+    import asyncio
+
+    agent, env, logs = make(tmp_path, [{"tools": 1}, {"tools": 1}])
+    real = agent.run_claude_code
+    n = {"calls": 0}
+
+    async def cancelled_second(prompt, environment, context, **kw):
+        n["calls"] += 1
+        await real(prompt, environment, context, **kw)
+        if n["calls"] == 2:
+            raise asyncio.CancelledError
+
+    monkeypatch.setattr(agent, "run_claude_code", cancelled_second)
+    with pytest.raises(asyncio.CancelledError):
+        await agent.run(INSTRUCTION, env, SimpleNamespace(metadata=None))
+    assert agent._summary["stop_reason"] == "cancelled"
+    assert (logs / "metis/summary.json").exists()
+    joined = (env.root / "logs/agent/claude-code.txt").read_text()
+    assert joined.count('"result"') == 2  # both rounds made it back for Harbor

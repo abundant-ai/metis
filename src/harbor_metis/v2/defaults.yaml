@@ -1,5 +1,5 @@
 # metis-v2 settings. Every path and prompt lives here, nothing is fixed in code.
-# Override with the `metis` agent kwarg (a YAML file path or a mapping).
+# Override with the `metis` agent kwarg (a mapping).
 # `time_budget_sec` and `deliverables` can also be passed directly.
 # In an override, a mapping is merged key by key and `null` removes a
 # default mapping (for example `subagents: {digger: null}`).
@@ -20,8 +20,8 @@ paths:
 time_budget_sec: null
 
 # Text added to Claude Code's system prompt. The task prompt is not changed.
-# Prompt files are relative to the settings file that names them, else to
-# this package. `$name` placeholders are filled in (see agent.py).
+# A prompt is a file in this package or the text itself. `$name`
+# placeholders are filled in (see agent.py).
 system_note: prompts/system_note.md
 
 # Subagents offered to the main agent. `tools: null` gives every tool.

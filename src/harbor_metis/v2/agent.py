@@ -181,10 +181,10 @@ class MetisV2(MetisClaudeCode):
                 .splitlines()
             )
         except OSError:
-            return {"stream": "missing"}
+            return {"ok": False, "stream": "missing"}
         event = init_event(lines)
         if event is None:
-            return {"stream": "no start event"}
+            return {"ok": False, "stream": "no start event"}
         listed = set(event.get("agents") or [])
         missing = sorted(set(self._agents) - listed)
         if missing:
@@ -217,16 +217,26 @@ class MetisV2(MetisClaudeCode):
             f"mkdir -p {bin_dir}",
         ]
         for name in TOOL_NAMES:
-            link = f"{bin_dir}/{name}"
+            link = shlex.quote(f"{lay.bin_dir}/{name}")
             lines += [
                 f'if [ -e {link} ] && [ "$(readlink -f {link})" != "$(readlink -f {tool})" ]; '
                 f"then echo '{name} already exists in the image at {link}' >&2; exit 42; fi",
                 f"ln -sf {tool} {link}",
             ]
+        writable = " ".join(
+            shlex.quote(d) for d in (lay.snapshots_dir, lay.work_dir, lay.record_dir)
+        )
         lines += [
             f"python3 {tool} init",
-            # The agent may not be root: let it write snapshots and the record.
-            f"chmod -R a+rwX {shlex.quote(lay.home)} {shlex.quote(lay.record_dir)}",
+            # The tool, its config and the start stamp stay root's, so the
+            # agent cannot change its own clock or commands. It may not be
+            # root, so the folders it writes are open to all, with the sticky
+            # bit keeping it from replacing root's files in them.
+            f"chown -R 0:0 {shlex.quote(lay.home)}",
+            f"chmod 755 {shlex.quote(lay.home)} {tool}",
+            f"chmod 644 {shlex.quote(lay.config)} "
+            f"{shlex.quote(lay.record_dir + '/state.json')}",
+            f"chmod 1777 {writable}",
         ]
         return "\n".join(lines)
 

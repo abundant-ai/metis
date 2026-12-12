@@ -1,11 +1,13 @@
 [project]
 name = "harbor-metis"
-version = "0.1.0"
+version = "0.2.0"
 description = "Metis: Claude Code harnesses for long research tasks (Harbor agents metis-v1 and metis-v2)"
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
-    "harbor",
+    # 0.27 is the minor both supported Harbor builds report. A new minor
+    # needs the tests in tests/test_harbor.py to pass first.
+    "harbor>=0.27,<0.28",
     # metis-v1 uses it for the journal summarizer and cost estimates.
     "litellm>=1.97.0,<2",
     "pydantic>=2.11.7,<3",

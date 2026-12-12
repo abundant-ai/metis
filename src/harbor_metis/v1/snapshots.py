@@ -61,11 +61,13 @@ class Snapshotter:
         deliverables: list[str],
         max_mb: int,
         logger: logging.Logger,
+        max_total_mb: int | None = None,
     ):
         self._host_dir = host_dir / "snapshots"
         self._sandbox_dir = f"{sandbox_dir.rstrip('/')}/snapshots"
         self._deliverables = deliverables
         self._max_mb = max_mb
+        self._max_total_mb = max_total_mb
         self._logger = logger
         self._last: Snapshot | None = None
         self._last_hashes: dict[str, str] = {}
@@ -152,7 +154,33 @@ class Snapshotter:
             except Exception as e:  # the host copy is the one that counts
                 self._logger.warning(f"Could not mirror snapshot {index}: {e}")
         self._last, self._last_hashes = snapshot, hashes
+        self._prune()
         return snapshot
+
+    def _prune(self) -> None:
+        """Remove the oldest host snapshots, never the newest, until all of
+        them together fit in max_total_mb."""
+        if self._max_total_mb is None or not self._host_dir.exists():
+            return
+        folders = sorted(p for p in self._host_dir.iterdir() if p.is_dir())
+        keep = self._last.host_path if self._last else None
+
+        def size_mb(path: Path) -> float:
+            return sum(f.stat().st_size for f in path.rglob("*") if f.is_file()) / 2**20
+
+        sizes = {p: size_mb(p) for p in folders}
+        total = sum(sizes.values())
+        for path in folders:
+            if total <= self._max_total_mb:
+                break
+            if path == keep:
+                continue
+            shutil.rmtree(path, ignore_errors=True)
+            total -= sizes[path]
+            self._logger.warning(
+                f"Removed host snapshot {path.name} to stay under "
+                f"{self._max_total_mb} MB"
+            )
 
     def place_for_grading(self, artifacts_dir: Path) -> list[Path]:
         """Put the newest snapshot where Harbor reads artifacts from the host.

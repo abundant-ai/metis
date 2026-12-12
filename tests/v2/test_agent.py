@@ -88,12 +88,13 @@ def test_settings_layers_and_removal(tmp_path):
     assert none.extra_cli_flags() == []
 
 
-def test_a_prompt_next_to_the_settings_file_is_used(tmp_path):
-    (tmp_path / "note.md").write_text(
-        "Custom note for $deliverables with {braces} and $unknown."
+def test_a_prompt_may_be_inline_text(tmp_path):
+    agent = make(
+        tmp_path,
+        metis={
+            "system_note": "Custom note for $deliverables with {braces} and $unknown."
+        },
     )
-    (tmp_path / "metis.yaml").write_text("system_note: note.md\n")
-    agent = make(tmp_path, metis=str(tmp_path / "metis.yaml"))
     assert agent.options.append_system_prompt == (
         "Custom note for /app/method with {braces} and $unknown."
     )
@@ -126,9 +127,8 @@ def test_bad_settings_fail_early_with_a_reason(bad, message):
 
 
 def test_oversized_prompts_are_refused(tmp_path):
-    (tmp_path / "big.md").write_text("x" * 40_000)
     with pytest.raises(ValueError, match="command line"):
-        make(tmp_path, metis={"system_note": str(tmp_path / "big.md")})
+        make(tmp_path, metis={"system_note": "x" * 40_000})
 
 
 class Env:

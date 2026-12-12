@@ -12,7 +12,6 @@ from harbor_metis.v1.journal import (
     SnapshotRef,
     TranscriptRef,
     parse_summary,
-    summarize,
 )
 from harbor_metis.v1.sessions import digest, parse_session
 from harbor_metis.v1.settings import load_settings
@@ -130,34 +129,15 @@ def test_parse_summary_reads_json_inside_other_text():
         parse_summary("no json here")
 
 
-async def test_summarize_fills_the_template_and_validates():
-    seen = {}
+def test_fill_matches_format_and_leaves_other_braces():
+    from harbor_metis.common import fill
 
-    async def completion(model, messages):
-        seen["model"], seen["prompt"] = model, messages[0]["content"]
-        reply = '{"tried": [], "untried_ideas": [], "improved": null}'
-        return type(
-            "R",
-            (),
-            {
-                "choices": [
-                    type("C", (), {"message": type("M", (), {"content": reply})})
-                ]
-            },
-        )
-
-    import logging
-
-    summary = await summarize(
-        model="m",
-        template="P:{previous} T:{transcript}",
-        transcript="[L1] AGENT: x",
-        previous="",
-        logger=logging.getLogger("t"),
-        completion=completion,
+    template = 'P:{previous} T:{transcript} {{"a": 1}} {other} {'
+    assert fill(template, previous="(none)", transcript="x") == (
+        'P:(none) T:x {"a": 1} {other} {'
     )
-    assert summary.improved is None
-    assert seen["prompt"] == "P:(none) T:[L1] AGENT: x"
+    real = "x {time_left} y {{z}}"
+    assert fill(real, time_left="1 h") == real.format(time_left="1 h")
 
 
 def entry(i, improved):
@@ -186,10 +166,7 @@ def test_journal_is_yaml_and_counts_the_stale_streak(tmp_path):
 
 
 def test_settings_layers_and_strings_from_the_command_line(tmp_path):
-    override = tmp_path / "metis.yaml"
-    override.write_text(
-        "limits:\n  max_declines: 3\npaths:\n  sandbox_dir: /work/metis\n"
-    )
+    override = {"limits": {"max_declines": 3}, "paths": {"sandbox_dir": "/work/metis"}}
     settings = load_settings(
         override, time_budget_sec="7200", deliverables="/app/method, /app/out"
     )
@@ -255,3 +232,59 @@ def test_journal_header_names_the_best_version_and_untried_ideas(tmp_path):
     assert doc["best_so_far"] == {"entry": 2, "snapshot": "/metis/snapshots/002"}
     assert doc["untried_ideas"] == ["stacking", "gp", "mixture"]
     assert list(doc) == ["best_so_far", "untried_ideas", "entries"]
+
+
+@pytest.mark.parametrize(
+    "override, message",
+    [
+        ("/etc/metis.yaml", "must be a mapping"),
+        ({"templates": {"continue": "/etc/hosts.txt"}}, "outside"),
+        ({"templates": {"continue": "../../../../etc/hosts.txt"}}, "outside"),
+        ({"templates": {"continue": "templates/nope.md"}}, "not a file"),
+        ({"paths": {"host_dir": "/etc"}}, "host_dir"),
+        ({"paths": {"host_dir": "../x"}}, "host_dir"),
+        ({"paths": {"sandbox_dir": "/metis; rm -rf /"}}, "plain"),
+    ],
+)
+def test_settings_never_reach_host_files(override, message):
+    with pytest.raises((ValueError, ValidationError), match=message):
+        settings = load_settings(override, time_budget_sec=60, deliverables="/app/m")
+        for name in settings.templates:
+            settings.template(name)
+
+
+def test_a_path_without_a_file_suffix_is_only_text():
+    settings = load_settings(
+        {"templates": {"continue": "/proc/self/environ"}},
+        time_budget_sec=60,
+        deliverables="/app/m",
+    )
+    assert settings.template("continue") == "/proc/self/environ"  # never read
+
+
+def test_a_template_may_be_inline_text():
+    settings = load_settings(
+        {"templates": {"continue": "Keep going, {time_left} left."}},
+        time_budget_sec=60,
+        deliverables="/app/m",
+    )
+    assert settings.template("continue") == "Keep going, {time_left} left."
+
+
+def test_total_snapshot_size_is_capped(tmp_path):
+    import logging
+
+    from harbor_metis.v1.snapshots import Snapshot, Snapshotter
+
+    snap = Snapshotter(
+        tmp_path, "/metis", ["/app/m"], 100, logging.getLogger("t"), max_total_mb=1
+    )
+    folders = []
+    for i in range(1, 4):
+        d = tmp_path / "snapshots" / f"{i:03d}"
+        d.mkdir(parents=True)
+        (d / "f.bin").write_bytes(b"x" * 600_000)
+        folders.append(d)
+    snap._last = Snapshot(index=3, host_path=folders[-1], sandbox_path="", tree_hash="")
+    snap._prune()
+    assert [p.exists() for p in folders] == [False, False, True]

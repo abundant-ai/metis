@@ -3,6 +3,7 @@ records commands. This is the path that differs between Harbor versions, so
 the flags are checked in the command Harbor actually sends."""
 
 import json
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -86,7 +87,7 @@ def test_v2_health_reads_the_main_start_event(tmp_path):
 
 
 def test_v2_health_without_a_stream_is_not_ok(tmp_path):
-    assert make(MetisV2, tmp_path).health() == {"stream": "missing"}
+    assert make(MetisV2, tmp_path).health() == {"ok": False, "stream": "missing"}
 
 
 def test_resolved_records_the_harbor_build(tmp_path):
@@ -96,3 +97,82 @@ def test_resolved_records_the_harbor_build(tmp_path):
             (tmp_path / cls.__name__ / "agent/metis/resolved.json").read_text()
         )
         assert saved["harbor"].get("version")
+
+
+class EnvRecordingEnv(RecordingEnv):
+    def __init__(self):
+        super().__init__()
+        self.envs: list[dict] = []
+
+    async def exec(self, command, **kwargs):
+        self.envs.append(dict(kwargs.get("env") or {}))
+        return await super().exec(command, **kwargs)
+
+
+async def test_harbor_private_attributes_still_do_what_metis_needs(tmp_path):
+    from harbor_metis.base import HARBOR_PRIVATE_ATTRIBUTES
+
+    agent = make(MetisV1, tmp_path)
+    for name in HARBOR_PRIVATE_ATTRIBUTES:
+        assert hasattr(agent, name), f"Harbor no longer has {name}"
+    # _resolved_env_vars: reaches the Claude Code run.
+    agent.set_claude_env("METIS_PROBE", "1")
+    env = EnvRecordingEnv()
+    await agent.run_claude_code("task", env, SimpleNamespace(metadata=None))
+    claude = [
+        e
+        for c, e in zip(env.commands, env.envs, strict=True)
+        if "claude --verbose" in c
+    ]
+    assert claude and claude[0].get("METIS_PROBE") == "1"
+
+
+async def test_one_off_flags_apply_to_one_run_only(tmp_path):
+    agent = make(MetisV1, tmp_path)
+    journal = await claude_command(
+        agent, one_off_flags=["--no-session-persistence", "--tools", "Read"]
+    )
+    assert "--no-session-persistence" in journal and "--tools Read" in journal
+    after = await claude_command(agent)
+    assert "--no-session-persistence" not in after and "--tools" not in after
+
+
+def test_kill_script_stops_claude_and_not_itself(tmp_path):
+    import shutil
+    import subprocess
+    import time
+
+    from harbor_metis.v1.agent import KILL_CLAUDE
+
+    if not shutil.which("python3") or not Path("/proc/self/cmdline").exists():
+        pytest.skip("needs /proc and python3")
+    fake = subprocess.Popen(
+        [
+            "python3",
+            "-c",
+            "import time; time.sleep(120)",
+            "claude",
+            "--verbose",
+            "--output-format=stream-json",
+        ]
+    )
+    bystander = subprocess.Popen(["python3", "-c", "import time; time.sleep(120)"])
+    try:
+        time.sleep(0.5)
+        done = subprocess.run(
+            ["sh", "-c", KILL_CLAUDE], capture_output=True, timeout=60
+        )
+        assert done.returncode == 0
+        assert fake.wait(timeout=10) is not None
+        assert bystander.poll() is None  # other processes are left alone
+    finally:
+        for p in (fake, bystander):
+            if p.poll() is None:
+                p.kill()
+
+
+def test_v2_tool_files_stay_root_owned(tmp_path):
+    script = make(MetisV2, tmp_path).install_script()
+    assert "a+rwX" not in script
+    assert "chmod 644 /metis/config.json /logs/agent/metis/state.json" in script
+    assert "chmod 1777 /metis/snapshots /metis/work /logs/agent/metis" in script

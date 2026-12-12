@@ -5,7 +5,6 @@ instead of copying them. The file is YAML, checked against the models here.
 """
 
 import json
-import logging
 import re
 from pathlib import Path
 from typing import Any, Literal
@@ -135,28 +134,3 @@ def parse_summary(text: str) -> Summary:
     if not match:
         raise ValueError("summarizer returned no JSON object")
     return Summary.model_validate(json.loads(match.group(0)))
-
-
-async def summarize(
-    *,
-    model: str,
-    template: str,
-    transcript: str,
-    previous: str,
-    logger: logging.Logger,
-    completion: Any = None,
-) -> Summary:
-    """Ask the summarizer model for one entry. Raises on any failure; the
-    caller records the error and keeps the pointers."""
-    if completion is None:
-        import litellm
-
-        completion = litellm.acompletion
-    prompt = template.format(previous=previous or "(none)", transcript=transcript)
-    response = await completion(
-        model=model, messages=[{"role": "user", "content": prompt}]
-    )
-    text = response.choices[0].message.content or ""
-    summary = parse_summary(text)
-    logger.debug(f"Journal summary: {len(summary.tried)} tried")
-    return summary

@@ -1,11 +1,11 @@
 """metis-v1 settings. defaults.yaml is the single source of defaults."""
 
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-from harbor_metis.common import check_paths, load_layers, read_file, split_paths
+from harbor_metis.common import check_paths, load_layers, prompt_text, split_paths
 
 PACKAGE_DIR = Path(__file__).resolve().parent
 
@@ -23,6 +23,11 @@ class Paths(_Strict):
     @model_validator(mode="after")
     def _check(self) -> "Paths":
         check_paths(self.deliverables, self.sandbox_dir)
+        host = PurePosixPath(self.host_dir)
+        if host.is_absolute() or ".." in host.parts or not host.parts:
+            raise ValueError(
+                "paths.host_dir must be a plain folder name under the agent logs"
+            )
         return self
 
 
@@ -35,6 +40,8 @@ class Limits(_Strict):
     max_retries: int = Field(ge=0)
     retry_backoff_sec: float = Field(ge=0)
     max_snapshot_mb: int = Field(gt=0)
+    # All snapshots together. The oldest are removed to stay under it.
+    max_total_snapshot_mb: int = Field(gt=0)
     stale_sessions_for_fresh: int = Field(ge=1)
 
 
@@ -44,7 +51,8 @@ class Compaction(_Strict):
 
 class Summarizer(_Strict):
     enabled: bool
-    model: str | None
+    # Longest a journal entry may take to write, in seconds.
+    timeout_sec: float = Field(gt=0)
     max_chars: int = Field(gt=0)
 
 
@@ -56,17 +64,17 @@ class Settings(_Strict):
     templates: dict[str, str]
 
     def template(self, name: str) -> str:
-        """The text of a message template."""
-        return read_file(self.templates[name], PACKAGE_DIR)
+        """The text of a message template: inline, or a file in the package."""
+        return prompt_text(self.templates[name], PACKAGE_DIR)
 
 
 def load_settings(
-    metis: str | Path | dict[str, Any] | None = None,
+    metis: dict[str, Any] | None = None,
     *,
     time_budget_sec: float | str | None = None,
     deliverables: list[str] | str | None = None,
 ) -> Settings:
-    """Defaults, then the `metis` file or mapping, then the direct kwargs.
+    """Defaults, then the `metis` mapping, then the direct kwargs.
     Raises ValueError with a readable message when the result does not make
     sense (for example no time budget or no deliverables)."""
     data = load_layers(PACKAGE_DIR / "defaults.yaml", metis)

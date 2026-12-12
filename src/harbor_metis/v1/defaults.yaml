@@ -1,6 +1,6 @@
 # metis-v1 settings. Every path, limit and message lives here, nothing is
-# fixed in code. Override with the `metis` agent kwarg (a YAML file path or a
-# mapping). `time_budget_sec` and `deliverables` can also be passed directly.
+# fixed in code. Override with the `metis` agent kwarg (a mapping).
+# `time_budget_sec` and `deliverables` can also be passed directly.
 # In an override, a mapping is merged key by key and `null` removes a default
 # mapping.
 
@@ -29,6 +29,8 @@ limits:
   retry_backoff_sec: 30
   # A deliverable larger than this is not snapshotted.
   max_snapshot_mb: 2048
+  # All snapshots together on the host. The oldest are removed to stay under.
+  max_total_snapshot_mb: 10240
   # Sessions in a row with no better result before a fresh-eyes session.
   stale_sessions_for_fresh: 2
 
@@ -39,12 +41,14 @@ compaction:
 
 summarizer:
   enabled: true
-  # Model that writes journal entries. null means the agent's own model.
-  model: null
+  # The entry is written by Claude Code in the sandbox, on the trial's own
+  # model, key and network, with only the Read tool and no saved session.
+  # Longest it may take, in seconds.
+  timeout_sec: 600
   # Most characters of one session's transcript given to the summarizer.
   max_chars: 400000
 
-# Message templates, relative to this package unless absolute.
+# Message templates: a file in this package, or the text itself.
 templates:
   continue: templates/continue.md
   fresh: templates/fresh.md
