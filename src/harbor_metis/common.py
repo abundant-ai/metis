@@ -22,6 +22,8 @@ import yaml
 from harbor.agents.installed.claude_code import ClaudeCodeOptions
 from pydantic import Field
 
+from harbor_metis.safe_fs import write_inside
+
 
 class MetisOptions(ClaudeCodeOptions):
     """Claude Code's options plus Metis's own (see each version's defaults.yaml)."""
@@ -148,14 +150,14 @@ def save_resolved(
         version = metadata.version("harbor-metis")
     except metadata.PackageNotFoundError:
         version = "unknown"
-    folder = Path(logs_dir) / "metis"
-    folder.mkdir(parents=True, exist_ok=True)
-    path = folder / "resolved.json"
-    path.write_text(
+    # The agent logs may be shared with the sandbox: never follow a link.
+    write_inside(
+        Path(logs_dir),
+        "metis/resolved.json",
         json.dumps(
             {"agent": agent, "metis_version": version, "settings": settings, **extra},
             indent=2,
             default=str,
-        )
+        ).encode(),
     )
-    return path
+    return Path(logs_dir) / "metis" / "resolved.json"

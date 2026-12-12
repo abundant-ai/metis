@@ -21,6 +21,7 @@ How it plugs into Harbor (through MetisClaudeCode, see base.py):
 
 import json
 import shlex
+import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 from string import Template
@@ -31,6 +32,7 @@ from harbor.models.trial.paths import EnvironmentPaths
 
 from harbor_metis.base import STREAM_FILE, MetisClaudeCode, harbor_build, init_event
 from harbor_metis.common import save_resolved
+from harbor_metis.safe_fs import read_inside, write_inside
 from harbor_metis.v2.settings import PACKAGE_DIR, Settings, load_settings
 
 TOOL_NAMES = ("snapshot", "snapshots")
@@ -175,9 +177,10 @@ class MetisV2(MetisClaudeCode):
         """Did the subagents reach Claude Code? Read from the main session's
         start event in the collected log, after the run."""
         try:
+            # The log folder may be shared with the sandbox: no links.
             lines = (
-                (Path(self.logs_dir) / STREAM_FILE)
-                .read_text(errors="replace")
+                read_inside(Path(self.logs_dir), STREAM_FILE)
+                .decode(errors="replace")
                 .splitlines()
             )
         except OSError:
@@ -199,9 +202,11 @@ class MetisV2(MetisClaudeCode):
     @override
     def metis_report(self) -> dict[str, Any]:
         health = self.health()
-        folder = Path(self.logs_dir) / "metis"
-        folder.mkdir(parents=True, exist_ok=True)
-        (folder / "health.json").write_text(json.dumps(health, indent=2))
+        write_inside(
+            Path(self.logs_dir),
+            "metis/health.json",
+            json.dumps(health, indent=2).encode(),
+        )
         return {"agent": self.name(), "health": health}
 
     def install_script(self) -> str:
@@ -251,16 +256,18 @@ class MetisV2(MetisClaudeCode):
                 f"Harbor moved the agent log folder to {logs} after metis-v2 wrote "
                 f"its prompts for {lay.record_dir}"
             )
-        local = Path(self.logs_dir) / "metis" / "tool-config.json"
-        local.write_text(
-            json.dumps(lay.tool_config(self.metis.time_budget_sec), indent=2)
-        )
+        config = json.dumps(lay.tool_config(self.metis.time_budget_sec), indent=2)
+        write_inside(Path(self.logs_dir), "metis/tool-config.json", config.encode())
         await environment.exec(
             f"mkdir -p {shlex.quote(lay.home)} {shlex.quote(lay.record_dir)}",
             user="root",
         )
         await environment.upload_file(PACKAGE_DIR / "tools/metis_tool.py", lay.tool)
-        await environment.upload_file(local, lay.config)
+        # Upload from a private temp file, not from the shared log folder.
+        with tempfile.TemporaryDirectory(prefix="metis-") as tmp:
+            local = Path(tmp) / "config.json"
+            local.write_text(config)
+            await environment.upload_file(local, lay.config)
         result = await environment.exec(self.install_script(), user="root")
         if result.return_code != 0:
             detail = str(result.stderr or result.stdout or "").strip()[-300:]

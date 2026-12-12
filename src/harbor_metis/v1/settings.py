@@ -7,6 +7,11 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from harbor_metis.common import check_paths, load_layers, prompt_text, split_paths
 
+# Trial folders Harbor mounts into the sandbox (or may), by name.
+MOUNTED_TRIAL_FOLDERS = frozenset(
+    {"agent", "verifier", "artifacts", "user-agent", "steps"}
+)
+
 PACKAGE_DIR = Path(__file__).resolve().parent
 
 
@@ -17,16 +22,23 @@ class _Strict(BaseModel):
 class Paths(_Strict):
     deliverables: list[str]
     sandbox_dir: str
-    # Folder under the agent's host logs dir for snapshots, journal and log.
+    # Folder in the trial folder, beside agent/, for snapshots, journal and
+    # log. Never one Harbor mounts into the sandbox.
     host_dir: str
 
     @model_validator(mode="after")
     def _check(self) -> "Paths":
         check_paths(self.deliverables, self.sandbox_dir)
         host = PurePosixPath(self.host_dir)
-        if host.is_absolute() or ".." in host.parts or not host.parts:
+        if (
+            len(host.parts) != 1
+            or host.is_absolute()
+            or self.host_dir in (".", "..")
+            or self.host_dir in MOUNTED_TRIAL_FOLDERS
+        ):
             raise ValueError(
-                "paths.host_dir must be a plain folder name under the agent logs"
+                "paths.host_dir must be one plain folder name in the trial "
+                f"folder, not one of {sorted(MOUNTED_TRIAL_FOLDERS)}"
             )
         return self
 

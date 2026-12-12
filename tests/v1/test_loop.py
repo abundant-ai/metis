@@ -42,8 +42,10 @@ class FakeEnv:
     def _p(self, path) -> Path:
         return self.root / str(path).lstrip("/")
 
+    mounted = False
+
     def is_path_mounted(self, *_):
-        return False
+        return self.mounted
 
     def _rewrite(self, command: str) -> str:
         """Run sandbox commands for real, with sandbox paths moved under root."""
@@ -65,7 +67,8 @@ class FakeEnv:
     async def download_dir(self, source, target):
         if self.dead:
             raise RuntimeError("sandbox is gone")
-        shutil.copytree(self._p(source), target, dirs_exist_ok=True)
+        # docker cp keeps links as links.
+        shutil.copytree(self._p(source), target, dirs_exist_ok=True, symlinks=True)
 
     async def download_file(self, source, target):
         if self.dead:
@@ -197,7 +200,7 @@ async def run(agent, env):
 
 
 def journal(logs):
-    return yaml.safe_load((logs / "metis/journal.yaml").read_text())["entries"]
+    return yaml.safe_load((logs.parent / "metis/journal.yaml").read_text())["entries"]
 
 
 async def test_first_prompt_is_unchanged_and_declines_stop_the_run(tmp_path):
@@ -219,7 +222,7 @@ async def test_first_prompt_is_unchanged_and_declines_stop_the_run(tmp_path):
     assert [e["id"] for e in entries] == [1, 2, 3, 4]
     assert entries[1]["snapshot"]["files_changed"] == ["app/method/run.py"]
     assert entries[2]["snapshot"]["same_as"] == 2  # nothing changed: one copy kept
-    assert (logs / "metis/snapshots/002/app/method/run.py").read_text() == "v2\n"
+    assert (logs.parent / "metis/snapshots/002/app/method/run.py").read_text() == "v2\n"
     # The agent sees the journal and the snapshots in the sandbox.
     assert (env.root / "metis/journal.yaml").exists()
     assert (env.root / "metis/snapshots/001/app/method/run.py").read_text() == "v1\n"
@@ -264,7 +267,9 @@ async def test_timeout_mid_session_gets_one_wrap_up_turn(tmp_path, monkeypatch):
     assert agent.killed == 1
     assert "Your time is up" in agent.prompts[1] and agent.kinds[1] == "resume"
     assert journal(logs)[-1]["session"]["kind"] == "wrap_up"
-    assert (logs / "metis/snapshots/002/app/method/run.py").read_text() == "final\n"
+    assert (
+        logs.parent / "metis/snapshots/002/app/method/run.py"
+    ).read_text() == "final\n"
 
 
 async def test_provider_error_waits_and_resumes(tmp_path):
@@ -652,6 +657,73 @@ async def test_harbor_cancelling_the_run_still_writes_the_summary(
     with pytest.raises(asyncio.CancelledError):
         await agent.run(INSTRUCTION, env, SimpleNamespace(metadata=None))
     assert agent._summary["stop_reason"] == "cancelled"
-    assert (logs / "metis/summary.json").exists()
+    assert (logs.parent / "metis/summary.json").exists()
     joined = (env.root / "logs/agent/claude-code.txt").read_text()
     assert joined.count('"result"') == 2  # both rounds made it back for Harbor
+
+
+def mount_logs(env, logs):
+    """Make the sandbox's /logs/agent the host's agent log folder, as Docker
+    does."""
+    import shutil as _sh
+
+    _sh.rmtree(env.root / "logs/agent")
+    (env.root / "logs/agent").symlink_to(logs)
+    env.mounted = True
+
+
+async def test_mounted_logs_never_follow_links_planted_by_the_sandbox(tmp_path):
+    secret = tmp_path / "host-secret.txt"
+    secret.write_text("TOKEN=do-not-leak\n")
+    agent, env, logs = make(
+        tmp_path, [{"tools": 2, "edit": "v1\n"}, {"tools": 0}, {"tools": 0}]
+    )
+    mount_logs(env, logs)
+    # The sandbox plants links where the host reads and writes.
+    (logs / "metis/resolved.json").unlink()
+    (logs / "metis/resolved.json").symlink_to(secret)
+    (logs / "metis/journal.yaml").symlink_to(secret)
+    (logs / "metis/summary.json").symlink_to(secret)
+    real = agent.run_claude_code
+
+    async def stream_is_a_link(prompt, environment, context, **kw):
+        await real(prompt, environment, context, **kw)
+        stream = logs / "claude-code.txt"
+        stream.unlink(missing_ok=True)
+        stream.symlink_to(secret)
+
+    agent.run_claude_code = stream_is_a_link
+    (env.root / "app/method/leak").symlink_to(secret)
+    await run(agent, env)
+
+    assert secret.read_text() == "TOKEN=do-not-leak\n"  # never written
+    for path in tmp_path.rglob("*"):
+        if path.is_file() and not path.is_symlink() and path != secret:
+            assert "do-not-leak" not in path.read_text(errors="replace"), path
+    assert not (logs / "claude-code.txt").is_symlink()
+    assert (logs.parent / "metis/summary.json").exists()
+    snap = logs.parent / "metis/snapshots/001/app/method"
+    assert (snap / "run.py").exists() and not (snap / "leak").exists()
+
+
+def test_safe_fs_refuses_links(tmp_path):
+    from harbor_metis.safe_fs import UnsafePath, read_inside, write_inside
+
+    root = tmp_path / "root"
+    (root / "a").mkdir(parents=True)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "f").write_text("secret")
+    (root / "link-dir").symlink_to(outside)
+    (root / "a/link-file").symlink_to(outside / "f")
+    with pytest.raises(UnsafePath):
+        read_inside(root, "link-dir/f")
+    with pytest.raises(UnsafePath):
+        read_inside(root, "a/link-file")
+    with pytest.raises(UnsafePath):
+        write_inside(root, "link-dir/new", b"x")
+    write_inside(root, "a/link-file", b"mine")  # replaces the link itself
+    assert (outside / "f").read_text() == "secret"
+    assert read_inside(root, "a/link-file") == b"mine"
+    with pytest.raises(UnsafePath):
+        read_inside(root, "../outside/f")

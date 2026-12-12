@@ -16,7 +16,7 @@ Two Claude Code harnesses for long research tasks, as [Harbor](https://github.co
 5. After two sessions with no better held-out result, the next session starts a fresh conversation from the files and the journal.
 6. If time runs out mid-session, the model gets one short turn to leave its best version in place.
 
-The deliverable in the sandbox is graded. Snapshots live on the host and the oldest are removed past `max_total_snapshot_mb`. If the sandbox died, the newest snapshot is copied to the trial's artifacts, for a verifier that runs in its own environment.
+The deliverable in the sandbox is graded. Snapshots, the journal and the run log live on the host in `<trial>/metis`, beside `agent/`. Harbor never mounts that folder into the sandbox. The oldest snapshots are removed past `max_total_snapshot_mb`. If the sandbox died, the newest snapshot is copied to the trial's artifacts, for a verifier that runs in its own environment.
 
 ## metis-v2
 
@@ -71,6 +71,7 @@ Oddish's workers and local runs have used different Harbor versions, and their C
 - metis-v1 tracks the conversation to resume itself,
 - a round with no readable output counts as unknown, not as a model that did nothing,
 - Claude Code is stopped by a `/proc` scan, not `pkill`, which slim images lack,
+- on Docker the agent log folder is shared with the sandbox, so every host read or write there goes through `safe_fs.py`, which refuses links, and links in snapshots are dropped,
 - if Harbor cancels the run, metis-v1 still joins the rounds and writes its summary,
 - metis-v2 checks after the run that its subagents reached Claude Code and reports it as `metis.health`,
 - every trial records the Harbor build in `agent/metis/resolved.json`.

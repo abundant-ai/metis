@@ -13,6 +13,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from harbor_metis.safe_fs import copy_tree_inside, drop_links
+
 
 @dataclass
 class Snapshot:
@@ -127,6 +129,9 @@ class Snapshotter:
         except BaseException:
             shutil.rmtree(target, ignore_errors=True)
             raise
+        # A copied link could point at a host file. Drop them all, so nothing
+        # later (hashing, mirroring, grading, upload) reads through one.
+        skipped += [f"{rel}: link, not kept" for rel in drop_links(target)]
         hashes = file_hashes(target)
         if not hashes:
             shutil.rmtree(target, ignore_errors=True)
@@ -183,23 +188,23 @@ class Snapshotter:
             )
 
     def place_for_grading(self, artifacts_dir: Path) -> list[Path]:
-        """Put the newest snapshot where Harbor reads artifacts from the host.
+        """Put the newest snapshot in the trial's artifacts folder.
 
-        Used only when the sandbox is gone: Harbor's own download then fails
-        and it uploads whatever is in this folder to the verifier.
+        Used only when the sandbox is gone or unreachable, for a verifier
+        that runs in its own environment. The artifacts folder may be shared
+        with the sandbox, so files are written without following links.
         """
         placed: list[Path] = []
         if self._last is None:
             return placed
         for path in self._deliverables:
             source = self.host_copy_of(self._last, path)
-            dest = artifacts_dir / path.lstrip("/")
-            if not source.exists() or dest.exists():
+            rel = path.lstrip("/")
+            if not source.exists() or (artifacts_dir / rel).exists():
                 continue
-            dest.parent.mkdir(parents=True, exist_ok=True)
-            if source.is_dir():
-                shutil.copytree(source, dest)
-            else:
-                shutil.copy2(source, dest)
-            placed.append(dest)
+            try:
+                if copy_tree_inside(source, artifacts_dir, rel):
+                    placed.append(artifacts_dir / rel)
+            except OSError as e:
+                self._logger.warning(f"Could not place {path} for grading: {e}")
         return placed

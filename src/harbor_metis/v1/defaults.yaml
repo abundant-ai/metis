@@ -10,7 +10,9 @@ paths:
   deliverables: []
   # Read-only folder in the sandbox for the journal and snapshot copies.
   sandbox_dir: /metis
-  # Folder under the agent's host logs dir for snapshots, journal and log.
+  # Folder in the trial folder, beside agent/, for snapshots, journal and
+  # log. It is never mounted into the sandbox, so the sandbox cannot change
+  # it or plant links in it.
   host_dir: metis
 
 limits:

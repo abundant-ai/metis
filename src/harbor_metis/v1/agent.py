@@ -19,8 +19,9 @@ from typing import Any, override
 from harbor.environments.base import BaseEnvironment
 from harbor.models.agent.context import AgentContext
 
-from harbor_metis.base import MetisClaudeCode, harbor_build
+from harbor_metis.base import STREAM_FILE, MetisClaudeCode, harbor_build
 from harbor_metis.common import fill, save_resolved
+from harbor_metis.safe_fs import UnsafePath, read_inside, write_inside
 from harbor_metis.v1.journal import (
     Entry,
     Journal,
@@ -140,7 +141,9 @@ class MetisV1(MetisClaudeCode):
             harbor=harbor_build(),
         )
         paths = self.metis.paths
-        self._host_dir = Path(logs_dir) / paths.host_dir
+        # Metis's own host files live beside the agent logs, in a folder
+        # Harbor never mounts into the sandbox.
+        self._host_dir = Path(logs_dir).parent / paths.host_dir
         self._sandbox_dir = paths.sandbox_dir.rstrip("/")
         self._journal = Journal(self._host_dir / "journal.yaml")
         self._snapshotter = Snapshotter(
@@ -239,32 +242,51 @@ class MetisV1(MetisClaudeCode):
         except Exception as e:
             self.logger.error(f"Could not stop Claude Code: {e}")
 
-    def _next_round(self) -> tuple[str, Path]:
-        """A new round file: its sandbox path (collected with the agent logs)
-        and the matching host path."""
+    def _next_round(self) -> str:
+        """A new round file's sandbox path. It is collected with the agent
+        logs."""
         self._round_counter += 1
         name = f"{self._round_counter:03d}.jsonl"
         remote = (self.environment_logs_dir / "metis" / "rounds" / name).as_posix()
         self._run_rounds.append(remote)
-        return remote, Path(self.logs_dir) / "metis" / "rounds" / name
+        return remote
 
     def _mounted(self, environment: BaseEnvironment) -> bool:
         return environment.is_path_mounted(
             self.environment_logs_dir, Path(self.logs_dir)
         )
 
+    async def _read_log(self, environment: BaseEnvironment, remote: str) -> str:
+        """A file the sandbox wrote under the agent logs, read on the host.
+
+        A mounted log folder is shared with the sandbox, so it is read
+        without following links. Otherwise the file is downloaded into
+        Metis's own host folder first.
+        """
+        rel = Path(remote).relative_to(self.environment_logs_dir).as_posix()
+        if self._mounted(environment):
+            try:
+                data = read_inside(Path(self.logs_dir), rel)
+            except FileNotFoundError:
+                return ""
+            except UnsafePath as e:
+                self.logger.error(f"Refused to read {rel}: {e}")
+                return ""
+            return data.decode(errors="replace")
+        local = self._host_dir / "downloaded" / rel
+        local.parent.mkdir(parents=True, exist_ok=True)
+        await environment.download_file(remote, local)
+        return read_inside(self._host_dir, f"downloaded/{rel}").decode(errors="replace")
+
     async def _collect_round(
-        self,
-        environment: BaseEnvironment,
-        remote: str | None = None,
-        local: Path | None = None,
+        self, environment: BaseEnvironment, remote: str | None = None
     ) -> tuple[str, list[str]]:
         """Move the stream Claude Code just wrote into a file of its own and
         read it. Each round therefore starts from no stream file, whether
         Harbor appends to it or overwrites it. Runs as the agent user, so the
         files keep the owner Claude Code writes them as."""
-        if remote is None or local is None:
-            remote, local = self._next_round()
+        if remote is None:
+            remote = self._next_round()
         stream = shlex.quote(self.sandbox_stream)
         await self.exec_as_agent(
             environment,
@@ -272,10 +294,7 @@ class MetisV1(MetisClaudeCode):
             f"if [ -f {stream} ]; then mv {stream} {shlex.quote(remote)}; "
             f"else : > {shlex.quote(remote)}; fi",
         )
-        if not self._mounted(environment):
-            local.parent.mkdir(parents=True, exist_ok=True)
-            await environment.download_file(remote, local)
-        return remote, local.read_text(errors="replace").splitlines()
+        return remote, (await self._read_log(environment, remote)).splitlines()
 
     async def _join_rounds(self, environment: BaseEnvironment) -> None:
         """Put this run's rounds back into Harbor's stream file, in order and
@@ -285,17 +304,19 @@ class MetisV1(MetisClaudeCode):
         if not self._run_rounds:
             return
         if self._mounted(environment):
-            names = [Path(r).name for r in self._run_rounds]
-            folder = Path(self.logs_dir) / "metis" / "rounds"
+            logs = Path(self.logs_dir)
             parts = []
-            for name in names:
-                text = (
-                    (folder / name).read_text(errors="replace")
-                    if (folder / name).exists()
-                    else ""
-                )
+            for remote in self._run_rounds:
+                rel = Path(remote).relative_to(self.environment_logs_dir).as_posix()
+                try:
+                    text = read_inside(logs, rel).decode(errors="replace")
+                except FileNotFoundError:
+                    text = ""
+                except OSError as e:
+                    self.logger.warning(f"Skipped round {rel}: {e}")
+                    text = ""
                 parts.append(text if not text or text.endswith("\n") else text + "\n")
-            (Path(self.logs_dir) / "claude-code.txt").write_text("".join(parts))
+            write_inside(logs, STREAM_FILE, "".join(parts).encode())
             return
         files = " ".join(shlex.quote(r) for r in self._run_rounds)
         try:
@@ -396,7 +417,6 @@ class MetisV1(MetisClaudeCode):
         remote = (
             self.environment_logs_dir / "metis" / "journal-runs" / f"{name}.jsonl"
         ).as_posix()
-        local = Path(self.logs_dir) / "metis" / "journal-runs" / f"{name}.jsonl"
         timeout = max(30.0, min(cfg.timeout_sec, self._hard_stop - self._clock()))
         try:
             await asyncio.wait_for(
@@ -415,7 +435,7 @@ class MetisV1(MetisClaudeCode):
             await self._kill_claude(environment)
             raise
         finally:
-            _, out = await self._collect_round(environment, remote, local)
+            _, out = await self._collect_round(environment, remote)
             info = parse_session(out)
             if info.cost_usd is not None:
                 self._costs[info.session_id or f"journal-{name}"] = info.cost_usd
@@ -592,7 +612,7 @@ class MetisV1(MetisClaudeCode):
             # was cut short, put the rounds back together and write the
             # summary, then let the cancellation through.
             try:
-                await self._collect_round(environment)
+                await asyncio.wait_for(self._collect_round(environment), timeout=120)
             except Exception as e:
                 self.logger.warning(f"Could not keep the last round: {e}")
             await self._finish(environment, "cancelled", started, state["sessions"])
@@ -691,7 +711,11 @@ class MetisV1(MetisClaudeCode):
     ) -> None:
         """Rounds joined back for Harbor, the deliverable placed if the
         sandbox died, and the run summary written."""
-        await self._join_rounds(environment)
+        try:
+            # Bounded, so a hung sandbox cannot hold up Harbor's teardown.
+            await asyncio.wait_for(self._join_rounds(environment), timeout=180)
+        except Exception as e:
+            self.logger.warning(f"Could not join the rounds: {e}")
         # If the sandbox is gone, Harbor cannot fetch the deliverable itself.
         # Put the newest host snapshot where a separate verifier reads it.
         placed: list[Path] = []

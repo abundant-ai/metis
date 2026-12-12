@@ -13,6 +13,8 @@
 
 ### Fixed
 
+- On mounted environments (Docker), the sandbox could plant links in the shared agent log folder and make the host read or write its own files. metis-v1 now keeps its host files in `<trial>/metis`, which is never mounted. Reads and writes in the shared folder refuse links (`safe_fs.py`). Snapshots drop links. Placing a snapshot for grading writes no links either.
+- Cleanup after a cancelled run has time limits.
 - Claude Code is stopped without `pkill`.
 - A cancelled metis-v1 run still joins its rounds and writes its summary.
 
