@@ -52,6 +52,14 @@ class MetisOptions(ClaudeCodeOptions):
 class MetisCodexOptions(CodexOptions):
     """Codex's options plus Metis's own."""
 
+    pricing_model: str | None = Field(
+        default=None,
+        description=(
+            "LiteLLM model id to price tokens with, when the model name is "
+            "a private deployment LiteLLM does not know."
+        ),
+    )
+
     metis: dict[str, Any] | None = _MetisFields.metis
     time_budget_sec: float | None = _MetisFields.time_budget_sec
     deliverables: str | list[str] | None = _MetisFields.deliverables

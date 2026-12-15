@@ -120,6 +120,8 @@ class Outcome:
     error: str | None = None
     # The sandbox file that holds this round's stream.
     round_path: str | None = None
+    # A resume that came back as a new conversation (see V1Loop._session).
+    conversation_lost: bool = False
 
 
 def without_resume(capabilities: Any) -> Any:
@@ -143,6 +145,12 @@ class V1Loop:
     # Flags for the journal writer's run: it reads files only and must not
     # leave a conversation behind.
     SUMMARIZER_FLAGS: list[str] = []
+    # Added to the journal writer's prompt, for engines whose flags cannot
+    # make it read-only.
+    SUMMARIZER_NOTE = ""
+    # Whether a resumed session reports the conversation id it continued. On
+    # such engines a different id means the resume silently started over.
+    RESUME_KEEPS_ID = False
 
     def __init__(self, logs_dir: Path, *args: Any, **kwargs: Any):
         super().__init__(logs_dir, *args, **kwargs)
@@ -178,6 +186,7 @@ class V1Loop:
         # relying on Harbor, whose versions handle it differently.
         self._session_id: str | None = None
         self._rounds_without_data = 0
+        self._lost_conversations = 0
         # Rounds are numbered across the whole trial, so a second run() in the
         # same trial (a multi-step task) never reuses a file name.
         self._round_counter = 0
@@ -431,7 +440,7 @@ class V1Loop:
                 self.run_agent(
                     f"Read {brief}. It holds your instructions and one work "
                     "session. Follow the instructions and reply with the JSON "
-                    "object only. Do not change any file.",
+                    f"object only.{self.SUMMARIZER_NOTE}",
                     environment,
                     context,
                     templated=False,
@@ -513,6 +522,21 @@ class V1Loop:
             "no_data",
         ) and not await self._alive(environment):
             end_reason = "sandbox_dead"
+        lost = bool(
+            self.RESUME_KEEPS_ID
+            and resume
+            and self._session_id
+            and info.session_id
+            and info.session_id != self._session_id
+        )
+        if lost:
+            # The conversation to continue was not found, so the engine began
+            # a new one that never saw the earlier work.
+            self._lost_conversations += 1
+            self.logger.warning(
+                f"Resume of {self._session_id} started a new conversation "
+                f"{info.session_id}; the next session starts fresh"
+            )
         if info.session_id:
             self._session_id = info.session_id
         elif not resume:
@@ -525,7 +549,7 @@ class V1Loop:
         self._cost_estimate += self._estimate_cost(info) or 0.0
         self._models.update(info.models)
         return Outcome(
-            end_reason, info, started, now_iso(), lines, 1, error, round_path
+            end_reason, info, started, now_iso(), lines, 1, error, round_path, lost
         )
 
     async def _record(
@@ -603,6 +627,7 @@ class V1Loop:
                 "kind": kind,
                 "end_reason": outcome.end_reason,
                 "error": outcome.error,
+                "conversation_lost": outcome.conversation_lost,
                 "tool_calls": outcome.info.tool_calls,
                 "compactions": outcome.info.compactions,
                 "models": dict(outcome.info.models),
@@ -725,6 +750,9 @@ class V1Loop:
                 streak = self._journal.stale_streak()
                 fresh = streak > 0 and streak % lim.stale_sessions_for_fresh == 0
                 kind = "fresh" if fresh or self._session_id is None else "resume"
+            if outcome.conversation_lost:
+                # Start over from the files and the journal, with the task.
+                kind = "fresh"
 
             left = hard_stop - self._clock()
             prompt = fill(
@@ -763,6 +791,7 @@ class V1Loop:
             "mixed_models": len(self._models) > 1,
             "newest_snapshot": newest.index if newest else None,
             "rounds_without_data": self._rounds_without_data,
+            "lost_conversations": self._lost_conversations,
             # Only read when the verifier runs in its own environment.
             "host_copy_for_separate_verifier": [str(p) for p in placed],
         }

@@ -2,6 +2,7 @@
 Codex that writes `codex exec --json` events like the real one."""
 
 import json
+from collections import Counter
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -10,7 +11,12 @@ import yaml
 from test_loop import FakeEnv
 
 from harbor_metis.v1.codex import MetisV1Codex
-from harbor_metis.v1.codex_stream import digest_codex, estimate_codex_cost, parse_codex
+from harbor_metis.v1.codex_stream import (
+    digest_codex,
+    estimate_codex_cost,
+    parse_codex,
+    usage_delta,
+)
 
 INSTRUCTION = "Improve the method in /app/method."
 
@@ -73,6 +79,9 @@ def test_reader_counts_tool_items_and_ignores_warnings_and_reconnects():
     assert info.assistant_messages == 1 and info.models == {"openai/gpt-x": 1}
     assert info.result["result"] == "done" and not info.errored
     assert info.usage["input_tokens"] == 1000 and info.usage["output_tokens"] == 100
+    # The usage is the conversation's running total: the last turn's, not a sum.
+    again = parse_codex(session_lines() + session_lines(usage={"input_tokens": 3}))
+    assert again.usage["input_tokens"] == 3
 
 
 def test_a_failed_turn_is_an_error_and_a_cut_turn_has_no_result():
@@ -147,6 +156,8 @@ class ScriptedCodex(MetisV1Codex):
         self._sleep = sleep
         self.killed = 0
         self.thread_counter = 0
+        # Codex's running total per conversation: 1000 input tokens a session.
+        self.totals: dict[str, int] = {}
 
     async def run_codex(
         self,
@@ -164,7 +175,7 @@ class ScriptedCodex(MetisV1Codex):
         if "--ephemeral" in flags:
             self.now += 20
             lines = [
-                ev(type="thread.started", thread_id="journal"),
+                ev(type="thread.started", thread_id=f"journal-{len(self.calls)}"),
                 item(
                     "item.completed",
                     "agent_message",
@@ -179,17 +190,23 @@ class ScriptedCodex(MetisV1Codex):
         self.now += step.get("took", 60)
         if "edit" in step:
             (self.env.root / "app/method/run.py").write_text(step["edit"])
-        if resume_session:
+        if resume_session and not step.get("lose_conversation"):
             thread = resume_session
         else:
             self.thread_counter += 1
             thread = step.get("thread", f"t{self.thread_counter}")
+        self.totals[thread] = self.totals.get(thread, 0) + 1000
         lines = session_lines(
             thread=thread,
             tools=step.get("tools", 0),
             text=step.get("text", "ok"),
             ended=step.get("ended", True),
             failed=step.get("failed", False),
+            usage={
+                "input_tokens": self.totals[thread],
+                "cached_input_tokens": 0,
+                "output_tokens": self.totals[thread] // 10,
+            },
         )
         out.write_text("\n".join(lines) + "\n")
         if "raises" in step:
@@ -253,14 +270,20 @@ async def test_sessions_resume_the_thread_and_journal_runs_leave_none(tmp_path):
     assert entries[0]["session"]["tool_calls"] == 3
     snaps = logs.parent / "metis/snapshots"
     assert (snaps / "002/app/method/run.py").read_text() == "v2\n"
-    # Cost: priced from turn.completed usage, journal runs included.
-    assert summary["cost_usd"] > 0
+    # Codex's usage is a running total per conversation: four sessions of
+    # 1000 new input tokens each, plus two journal runs of 10, count once.
+    assert agent.reported_tokens() == {"input": 4020, "cache": 0, "output": 400}
+    assert summary["cost_usd"] == pytest.approx(
+        estimate_codex_cost(
+            Counter(input_tokens=4020, output_tokens=400), "openai/gpt-4o"
+        )
+    )
     # Harbor's codex.txt holds the rounds of the work sessions, joined.
     joined = (env.root / "logs/agent/codex.txt").read_text()
     assert joined.count('"turn.completed"') == 4
 
 
-async def test_timeout_kills_codex_and_wraps_up_in_the_same_thread(tmp_path):
+async def test_a_timeout_past_the_hard_stop_kills_codex_without_a_wrap_up(tmp_path):
     agent, env, logs = make(
         tmp_path,
         [{"tools": 2, "took": 7000, "raises": TimeoutError(), "ended": False}],
@@ -305,6 +328,62 @@ async def test_a_cut_session_without_a_thread_starts_fresh(tmp_path):
     agent.script[0]["raises"] = RuntimeError("boom")
     await run(agent, env)
     assert work_calls(agent)[1]["resume"] is None
+
+
+async def test_a_resume_that_comes_back_as_a_new_conversation_starts_fresh(
+    tmp_path,
+):
+    agent, env, logs = make(
+        tmp_path,
+        [{"tools": 1}, {"tools": 1, "lose_conversation": True}, {"tools": 0}, {}],
+    )
+    summary = await run(agent, env)
+    work = work_calls(agent)
+    assert work[1]["resume"] == "t1"  # asked to continue, got t2 instead
+    # The next session starts over with the task rather than continuing t2.
+    assert work[2]["resume"] is None and INSTRUCTION in work[2]["prompt"]
+    assert summary["lost_conversations"] == 1
+
+
+def test_usage_counts_only_the_growth_of_a_conversation():
+    first = Counter(input_tokens=1000, cached_input_tokens=0, output_tokens=10)
+    later = Counter(input_tokens=2500, cached_input_tokens=800, output_tokens=30)
+    assert usage_delta(first, None) == first
+    assert usage_delta(later, first) == Counter(
+        input_tokens=1500, cached_input_tokens=800, output_tokens=20
+    )
+    # A smaller total is a new conversation under a reused id: count it all.
+    assert usage_delta(first, later) == first
+
+
+def test_cost_uses_base_rates_not_the_long_context_tier():
+    import litellm
+
+    tiered = [
+        m
+        for m, p in litellm.model_cost.items()
+        if m.startswith("gpt-") and any("above" in k for k in p)
+    ]
+    if not tiered:
+        pytest.skip("no tiered OpenAI price in this LiteLLM")
+    name = tiered[0]
+    price = litellm.model_cost[name]
+    usage = Counter(input_tokens=900_000, cached_input_tokens=0, output_tokens=0)
+    assert estimate_codex_cost(usage, name) == pytest.approx(
+        900_000 * price["input_cost_per_token"]
+    )
+
+
+def test_a_pricing_model_prices_a_private_deployment(tmp_path):
+    agent = MetisV1Codex(
+        logs_dir=tmp_path / "agent",
+        model_name="openai/my-azure-deployment",
+        deliverables="/app/m",
+        time_budget_sec=3600,
+        pricing_model="openai/gpt-4o",
+    )
+    info = parse_codex(session_lines())
+    assert agent._estimate_cost(info) > 0
 
 
 def test_codex_agent_is_registered_and_refuses_resume():

@@ -10,22 +10,38 @@ snapshots, the journal and the stop decision. What differs:
   behind and the work conversation stays the one to continue. Codex has no
   read-only switch that works beside Harbor's sandbox bypass, so the writer
   is only told not to change files. It runs after the session's snapshot.
-- Codex reports tokens, not dollars, so the cost is LiteLLM's price for the
-  tokens in `turn.completed`. It is unknown (0) for a model LiteLLM does not
-  price and for a session cut off before its turn ended, so `cost_cap_usd`
-  is only as good as that.
-- There is no compaction hook. Every resumed session's message already
-  says where the journal is.
+- Codex reports tokens, not dollars. `turn.completed` holds the
+  conversation's running total, so each session counts only the growth over
+  the last total seen for its conversation. The cost is that usage at
+  LiteLLM's base rates for `pricing_model` (default: the model name). It is
+  unknown (0) for a model LiteLLM does not price and for a session cut off
+  before its turn ended, so `cost_cap_usd` is only as good as that.
+- Harbor keeps only the newest conversation's session files, so its token
+  counts would cover that one only. Metis reports its own totals over every
+  session and journal run instead.
+- A resume whose conversation was not found starts a new conversation
+  without an error. Codex reports the id it continued, so Metis sees this
+  and makes the next session a fresh one.
+- `compaction.window_tokens` becomes Codex's `model_auto_compact_token_limit`:
+  the token count at which Codex compacts, not the window size. There is no
+  compaction hook. Every resumed session's message already says where the
+  journal is.
 """
 
 import shlex
-from typing import override
+from collections import Counter
+from typing import Any, override
 
 from harbor.environments.base import BaseEnvironment
 
 from harbor_metis.base import MetisCodex
 from harbor_metis.v1.agent import V1Loop, without_resume
-from harbor_metis.v1.codex_stream import digest_codex, estimate_codex_cost, parse_codex
+from harbor_metis.v1.codex_stream import (
+    digest_codex,
+    estimate_codex_cost,
+    parse_codex,
+    usage_delta,
+)
 from harbor_metis.v1.sessions import SessionInfo
 
 # Stops every `codex exec --json` in the sandbox without pkill. A process
@@ -69,11 +85,19 @@ class MetisV1Codex(V1Loop, MetisCodex):
 
     capabilities = without_resume(MetisCodex.capabilities)
     SUMMARIZER_FLAGS = ["--ephemeral"]
+    SUMMARIZER_NOTE = " Do not change any file."
+    RESUME_KEEPS_ID = True
 
     @staticmethod
     @override
     def name() -> str:
         return "metis-v1-codex"
+
+    def __init__(self, *args: Any, **kwargs: Any):
+        # The last running total seen per conversation, and the run's tokens.
+        self._usage_seen: dict[str, Counter] = {}
+        self._tokens: Counter = Counter()
+        super().__init__(*args, **kwargs)
 
     @override
     def _configure_compaction(self, window_tokens: int | None) -> None:
@@ -98,7 +122,24 @@ class MetisV1Codex(V1Loop, MetisCodex):
 
     @override
     def _estimate_cost(self, info: SessionInfo) -> float | None:
-        return estimate_codex_cost(info.usage, self.model_name)
+        """Price the session's new usage, and add it to the run's tokens."""
+        if not any(info.usage.values()):
+            return None
+        key = info.session_id or f"no-id-{len(self._usage_seen)}"
+        new = usage_delta(info.usage, self._usage_seen.get(key))
+        self._usage_seen[key] = Counter(info.usage)
+        self._tokens.update(new)
+        return estimate_codex_cost(new, self.options.pricing_model or self.model_name)
+
+    @override
+    def reported_tokens(self) -> dict[str, int] | None:
+        if not self._tokens:
+            return None
+        return {
+            "input": self._tokens["input_tokens"],
+            "cache": self._tokens["cached_input_tokens"],
+            "output": self._tokens["output_tokens"],
+        }
 
     @override
     async def _kill_agent(self, environment: BaseEnvironment) -> None:

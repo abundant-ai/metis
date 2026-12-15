@@ -123,6 +123,11 @@ class MetisHooks:
         """The run's cost, when the agent knows it better than Harbor does."""
         return None
 
+    def reported_tokens(self) -> dict[str, int] | None:
+        """The run's token counts (`input`, `cache`, `output`), when the agent
+        knows them better than Harbor does."""
+        return None
+
     @property
     def sandbox_stream(self) -> str:
         """The coding agent's JSON output in the sandbox."""
@@ -146,6 +151,11 @@ class MetisHooks:
         cost = self.reported_cost_usd()
         if cost is not None:
             context.cost_usd = cost
+        tokens = self.reported_tokens()
+        if tokens is not None:
+            context.n_input_tokens = tokens["input"]
+            context.n_cache_tokens = tokens["cache"]
+            context.n_output_tokens = tokens["output"]
         report = self.metis_report()
         if report:
             context.metadata = {**(context.metadata or {}), "metis": report}

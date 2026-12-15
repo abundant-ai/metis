@@ -1,10 +1,11 @@
 # Metis
 
-Two Claude Code harnesses for long research tasks, as [Harbor](https://github.com/abundant-ai/harbor-mainline) agents. Both keep the task prompt unchanged.
+Harnesses for long research tasks, as [Harbor](https://github.com/abundant-ai/harbor-mainline) agents. All keep the task prompt unchanged.
 
 | Agent | Import path | Idea |
 |---|---|---|
 | `metis-v1` | `harbor_metis:MetisV1` | A controller outside the sandbox runs Claude Code in a loop. It keeps snapshots and a journal on the host and decides when the run ends. |
+| `metis-v1-codex` | `harbor_metis:MetisV1Codex` | The metis-v1 controller running OpenAI's Codex instead of Claude Code. |
 | `metis-v2` | `harbor_metis:MetisV2` | Plain Claude Code plus two commands (`snapshot`, `snapshots`) and two subagents (`explorer`, `digger`). The model decides when it is done. |
 
 ## metis-v1
@@ -19,6 +20,18 @@ Two Claude Code harnesses for long research tasks, as [Harbor](https://github.co
 6. If time runs out mid-session, the model gets one short turn to leave its best version in place.
 
 The deliverable in the sandbox is graded. Snapshots, the journal and the run log live on the host in `<trial>/metis`, beside `agent/`. Harbor never mounts that folder into the sandbox. The oldest snapshots are removed past `max_total_snapshot_mb`. If the sandbox died, the newest snapshot is copied to the trial's artifacts, for a verifier that runs in its own environment.
+
+### metis-v1-codex
+
+The same controller, snapshots, journal and stop rules, with Codex as the engine. Each session is one `codex exec` and a resumed one is `codex exec resume`. What differs from Claude Code:
+
+- The journal writer runs with `--ephemeral`, so it leaves no conversation behind. Codex cannot be made read-only beside Harbor's sandbox bypass, so the writer is told not to change files. It runs after the session's snapshot.
+- Codex reports tokens, not dollars, and its token counts are a running total per conversation. Metis counts each conversation's growth once and prices it at LiteLLM's base rates. Set `pricing_model` when the model name is a private deployment LiteLLM does not know. The cost cap is only as good as that price.
+- Harbor keeps only the newest conversation's files, so Metis reports its own token totals over every session.
+- If a resume comes back as a new conversation, Metis logs it and starts the next session fresh.
+- `compaction.window_tokens` sets Codex's `model_auto_compact_token_limit`, the point where it compacts. There is no compaction hook.
+
+On Oddish, submit agent `codex` with import path `harbor_metis:MetisV1Codex` and an OpenAI model. Oddish runs it on its own Codex wrapper, so the OpenAI key stays outside the sandbox as for stock Codex.
 
 ## metis-v2
 
@@ -41,7 +54,7 @@ harbor run -p <task dir> -a harbor_metis:MetisV2 -m anthropic/claude-opus-5-5 \
   --ak deliverables=/app/method --ak time_budget_sec=72000
 ```
 
-On Oddish, submit agent `claude-code` with the import path above. Oddish registers both classes as Claude Code, so its key, network and redaction handling apply. It fills `deliverables` from the task's artifacts and `time_budget_sec` from the agent timeout if they are not given.
+On Oddish, submit agent `claude-code` with the import path above (agent `codex` for `MetisV1Codex`, see above). Oddish registers the Claude classes as Claude Code, so its key, network and redaction handling apply. It fills `deliverables` from the task's artifacts and `time_budget_sec` from the agent timeout if they are not given.
 
 | Option | metis-v1 | metis-v2 |
 |---|---|---|
@@ -55,10 +68,12 @@ Settings are never read from files on the machine running Harbor. A prompt or te
 
 ```
 src/harbor_metis/
-  base.py          the only place Metis touches Harbor (see below)
+  base.py          the only place Metis touches Harbor (see below): the
+                   Claude Code and Codex bases
   common.py        options, settings layering, path checks, resolved.json
-  v1/              agent.py (the controller), journal, sessions, snapshots,
-                   settings, defaults.yaml, templates/
+  v1/              agent.py (the controller and metis-v1), codex.py and
+                   codex_stream.py (metis-v1-codex), journal, sessions,
+                   snapshots, settings, defaults.yaml, templates/
   v2/              agent.py, settings, defaults.yaml, prompts/,
                    tools/metis_tool.py (runs in the sandbox)
 tests/             test_common.py, test_harbor.py, v1/, v2/
@@ -76,6 +91,7 @@ Oddish's workers and local runs have used different Harbor versions, and their C
 - on Docker the agent log folder is shared with the sandbox, so every host read or write there goes through `safe_fs.py`, which refuses links, and links in snapshots are dropped,
 - if Harbor cancels the run, metis-v1 still joins the rounds and writes its summary,
 - metis-v2 checks after the run that its subagents reached Claude Code and reports it as `metis.health`,
+- Harbor's Codex agent resumes `--last` on one version and by id on the other. metis-v1-codex keeps the work conversation the only one in `agent/sessions` (journal runs are `--ephemeral`), so both continue the same one,
 - every trial records the Harbor build in `agent/metis/resolved.json`.
 
 The tests run against both Harbor versions in CI. `tests/test_harbor.py` checks the flags in the command Harbor's own `run()` sends.
@@ -97,7 +113,7 @@ The exact code behind the metis-v1 run is on the [`w-controller`](https://github
 - Both tell the model the time left. Plain Claude Code does not, so that is part of what a comparison measures.
 - Scores and the held-out flag in the journal and the record are the model's own report.
 - metis-v2's subagents add cost. Compare runs at equal cost, not equal turns.
-- Claude Code only.
+- metis-v2 runs on Claude Code only.
 
 ## Develop
 

@@ -7,7 +7,10 @@ The events Metis reads:
   are the item types in TOOL_ITEMS. An `agent_message` is model text. An
   item of type `error` is a warning (for example unknown model metadata),
   not a failure.
-- `turn.completed`: the end of a turn, with its token usage.
+- `turn.completed`: the end of a turn, with token usage. The usage is a
+  running total for the whole conversation: a resumed run reloads it from
+  the session file and adds to it. The controller therefore counts only the
+  growth over the last total it saw for that conversation (usage_delta).
 - `turn.failed`: the turn ended in an error. A top-level `error` event
   alone is not a failure: Codex sends one per reconnect attempt.
 """
@@ -30,7 +33,12 @@ TOOL_ITEMS = frozenset(
     }
 )
 
-USAGE_KEYS = ("input_tokens", "cached_input_tokens", "output_tokens")
+USAGE_KEYS = (
+    "input_tokens",
+    "cached_input_tokens",
+    "cache_write_input_tokens",
+    "output_tokens",
+)
 
 
 def parse_codex(lines: list[str], model: str | None = None) -> SessionInfo:
@@ -38,7 +46,9 @@ def parse_codex(lines: list[str], model: str | None = None) -> SessionInfo:
 
     `result` is set only when the turn ended (completed or failed), in the
     shape the controller reads for every engine: `subtype`, `is_error`, and
-    `result`, the model's last message.
+    `result`, the model's last message. `usage` is the conversation's running
+    total from the last `turn.completed`. `compactions` stays 0: Codex's JSON
+    output does not report them.
     """
     info = SessionInfo()
     tools: set[str] = set()
@@ -52,20 +62,23 @@ def parse_codex(lines: list[str], model: str | None = None) -> SessionInfo:
             item = event.get("item")
             if not isinstance(item, dict):
                 continue
-            item_id = str(item.get("id"))
             item_type = item.get("type")
+            item_id = item.get("id")
+            if item_id is None:
+                # Count an item without an id once, when it completes.
+                if kind != "item.completed":
+                    continue
+                item_id = f"no-id-{len(tools) + len(messages)}"
+            item_id = str(item_id)
             if item_type in TOOL_ITEMS:
                 tools.add(item_id)
             elif item_type == "agent_message" and kind == "item.completed":
                 messages.add(item_id)
                 last_text = str(item.get("text") or "")
-            elif "compact" in str(item_type) and kind == "item.completed":
-                info.compactions += 1
         elif kind == "turn.completed":
             usage = event.get("usage")
             if isinstance(usage, dict):
-                for key in USAGE_KEYS:
-                    info.usage[key] += int(usage.get(key) or 0)
+                info.usage = Counter({k: int(usage.get(k) or 0) for k in USAGE_KEYS})
             info.result = {"subtype": "success", "is_error": False}
         elif kind == "turn.failed":
             error = event.get("error")
@@ -80,9 +93,24 @@ def parse_codex(lines: list[str], model: str | None = None) -> SessionInfo:
     return info
 
 
+def usage_delta(total: Counter, previous: Counter | None) -> Counter:
+    """New usage in a conversation whose running total went from `previous`
+    to `total`. A total that went down (a new conversation reusing an id)
+    counts in full."""
+    if not previous or any(total[k] < previous[k] for k in USAGE_KEYS):
+        return Counter(total)
+    return Counter({k: total[k] - previous[k] for k in USAGE_KEYS})
+
+
 def estimate_codex_cost(usage: Counter, model: str | None) -> float | None:
-    """Price `turn.completed` usage with LiteLLM's table, the way Harbor's
-    Codex agent does. None if the model is not in the table."""
+    """Price token usage at the model's base LiteLLM rates. None if LiteLLM
+    has no price for the model.
+
+    Base rates on purpose: the usage here sums many API calls, and LiteLLM's
+    long-context tiers apply to one call's size, so passing the sum to
+    `cost_per_token` would price every token at the long-context rate.
+    Calls above a tier's threshold are therefore priced a little low.
+    """
     if not model or not any(usage.values()):
         return None
     try:
@@ -93,13 +121,19 @@ def estimate_codex_cost(usage: Counter, model: str | None) -> float | None:
                 break
         else:
             return None
-        prompt, completion = litellm.cost_per_token(
-            model=name,
-            prompt_tokens=usage["input_tokens"],
-            completion_tokens=usage["output_tokens"],
-            cache_read_input_tokens=usage["cached_input_tokens"],
+        price = litellm.model_cost[name]
+        inp = float(price.get("input_cost_per_token") or 0.0)
+        out = float(price.get("output_cost_per_token") or 0.0)
+        read = price.get("cache_read_input_token_cost")
+        write = price.get("cache_creation_input_token_cost")
+        read = inp if read is None else float(read)
+        write = inp if write is None else float(write)
+        cached = min(usage["cached_input_tokens"], usage["input_tokens"])
+        written = min(usage["cache_write_input_tokens"], usage["input_tokens"] - cached)
+        plain = usage["input_tokens"] - cached - written
+        return (
+            plain * inp + cached * read + written * write + usage["output_tokens"] * out
         )
-        return float(prompt + completion)
     except Exception:
         return None
 

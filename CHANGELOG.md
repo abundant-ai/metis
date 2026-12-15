@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.3.0
+
+### Added
+
+- metis-v1-codex (`harbor_metis:MetisV1Codex`): the metis-v1 controller on OpenAI's Codex CLI, through Harbor's Codex agent. Journal runs are `--ephemeral`. Cost comes from Codex's running token totals, counted once per conversation and priced at LiteLLM's base rates (`pricing_model` names the price for a private deployment). A resume that comes back as a new conversation is logged and followed by a fresh session.
+- `MetisCodex` in `base.py`. Each Codex session runs through the next `run()` after Metis in the bases, so a platform's own Codex wrapper (such as a key forwarder) wraps every session.
+
+### Changed
+
+- The metis-v1 controller is engine-neutral (`V1Loop`). metis-v1 on Claude Code behaves as before.
+- The run summary has `lost_conversations`, and each log row `conversation_lost`.
+
 ## 0.2.1
 
 ### Fixed

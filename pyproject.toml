@@ -1,7 +1,7 @@
 [project]
 name = "harbor-metis"
-version = "0.2.1"
-description = "Metis: Claude Code harnesses for long research tasks (Harbor agents metis-v1 and metis-v2)"
+version = "0.3.0"
+description = "Metis: harnesses for long research tasks (Harbor agents metis-v1, metis-v1-codex and metis-v2)"
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
