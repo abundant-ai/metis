@@ -202,11 +202,14 @@ class MetisV2(MetisClaudeCode):
     @override
     def metis_report(self) -> dict[str, Any]:
         health = self.health()
-        write_inside(
-            Path(self.logs_dir),
-            "metis/health.json",
-            json.dumps(health, indent=2).encode(),
-        )
+        try:
+            write_inside(
+                Path(self.logs_dir),
+                "metis/health.json",
+                json.dumps(health, indent=2).encode(),
+            )
+        except OSError as e:  # the report below still carries it
+            self.logger.warning(f"Could not write metis/health.json: {e}")
         return {"agent": self.name(), "health": health}
 
     def install_script(self) -> str:

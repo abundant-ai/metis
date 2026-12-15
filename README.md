@@ -12,7 +12,9 @@ Two Claude Code harnesses for long research tasks, as [Harbor](https://github.co
 1. Claude Code works on the task until it stops.
 2. The controller copies the deliverable folders to the host as a numbered snapshot.
 3. A short Claude Code run in the sandbox reads that session's transcript and writes a structured journal entry: what was tried, the scores reported, and whether each was held-out. It uses the trial's own key and route, has its own timeout, and its cost is counted. It runs without saving a session and with only the Read tool, so it never joins the work conversation.
-4. The controller stops when the time is up, when the model declines twice in a row, or at the cost cap. Otherwise it resumes the model with the time left and where the journal is.
+4. The controller stops when the time is up, when the model declines twice in a row, at the cost cap (checked between sessions), when failures run out of retries, or when the sandbox dies. Otherwise it resumes the model with the time left and where the journal is.
+
+   Journal entries are written only in working time. The wrap-up turn gets the time left before the hard stop, so the final snapshot always fits in `finalize_reserve_sec`. A budget must leave at least 5 minutes of work after `wrap_up_sec` and `finalize_reserve_sec`. Sessions, snapshots and journal entries are numbered across the whole trial, so a second step never replaces the first. Harbor's `resume` and `load` are declared unsupported, since the controller runs its own conversations.
 5. After two sessions with no better held-out result, the next session starts a fresh conversation from the files and the journal.
 6. If time runs out mid-session, the model gets one short turn to leave its best version in place.
 

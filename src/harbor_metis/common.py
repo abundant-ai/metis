@@ -124,6 +124,10 @@ def inside(inner: str, outer: str) -> bool:
     return a == b or b in a.parents
 
 
+_OFF_LIMITS = ("/logs", "/proc", "/sys", "/dev")
+_SYSTEM_DIRS = ("/etc", "/usr", "/bin", "/sbin", "/lib", "/lib64", "/boot", "/var")
+
+
 def check_paths(deliverables: list[str], sandbox_dir: str, *others: str) -> None:
     """Deliverables named, every path absolute, and the Metis folder neither
     inside a deliverable nor containing one."""
@@ -134,6 +138,16 @@ def check_paths(deliverables: list[str], sandbox_dir: str, *others: str) -> None
             raise ValueError(f"'{path}' must be a plain absolute sandbox path")
         if ".." in PurePosixPath(path).parts:
             raise ValueError(f"'{path}' must not contain '..'")
+        # /logs is shared with the host on some environments, and the others
+        # are the system itself: Metis copies, chowns and chmods its paths.
+        if path.rstrip("/") == "" or any(inside(path, d) for d in _OFF_LIMITS):
+            raise ValueError(
+                f"'{path}' must not be / or inside {', '.join(_OFF_LIMITS)}"
+            )
+    if any(inside(sandbox_dir, d) for d in _SYSTEM_DIRS):
+        raise ValueError(
+            f"paths.sandbox_dir '{sandbox_dir}' must not be inside a system folder"
+        )
     for path in deliverables:
         if inside(sandbox_dir, path) or inside(path, sandbox_dir):
             raise ValueError(

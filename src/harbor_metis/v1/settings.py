@@ -7,6 +7,9 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from harbor_metis.common import check_paths, load_layers, prompt_text, split_paths
 
+# Least working time a run must have, before the wrap-up and final reserve.
+MIN_WORK_SEC = 300.0
+
 # Trial folders Harbor mounts into the sandbox (or may), by name.
 MOUNTED_TRIAL_FOLDERS = frozenset(
     {"agent", "verifier", "artifacts", "user-agent", "steps"}
@@ -55,6 +58,17 @@ class Limits(_Strict):
     # All snapshots together. The oldest are removed to stay under it.
     max_total_snapshot_mb: int = Field(gt=0)
     stale_sessions_for_fresh: int = Field(ge=1)
+
+    @model_validator(mode="after")
+    def _leaves_working_time(self) -> "Limits":
+        work = self.time_budget_sec - self.wrap_up_sec - self.finalize_reserve_sec
+        if work < MIN_WORK_SEC:
+            raise ValueError(
+                f"time_budget_sec {self.time_budget_sec:g} leaves {work:g}s of work "
+                f"after wrap_up_sec ({self.wrap_up_sec:g}) and finalize_reserve_sec "
+                f"({self.finalize_reserve_sec:g}). It needs at least {MIN_WORK_SEC:g}s."
+            )
+        return self
 
 
 class Compaction(_Strict):

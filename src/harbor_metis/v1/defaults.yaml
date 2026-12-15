@@ -8,7 +8,8 @@ paths:
   # Sandbox paths of the work that is graded (the task's artifacts). Required,
   # absolute.
   deliverables: []
-  # Read-only folder in the sandbox for the journal and snapshot copies.
+  # Folder in the sandbox for the journal and snapshot copies. Not under
+  # /logs or a system folder.
   sandbox_dir: /metis
   # Folder in the trial folder, beside agent/, for snapshots, journal and
   # log. It is never mounted into the sandbox, so the sandbox cannot change
@@ -25,6 +26,7 @@ limits:
   # Resumed sessions in a row that end without any tool call before stopping.
   max_declines: 2
   # Stop when the run has cost this much. null means no cap.
+  # Checked between sessions, so one session can go past it.
   cost_cap_usd: null
   # Failed sessions in a row (provider errors, crashes) before stopping.
   max_retries: 5

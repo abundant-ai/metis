@@ -196,9 +196,17 @@ def load_hashes(folder):
         return {}
 
 
+def read_only(path):
+    """Clear the write bits, so an in-place edit of a saved file (which a
+    hardlink would share with other snapshots) fails for a non-root user."""
+    mode = os.stat(path).st_mode & 0o7777
+    os.chmod(path, mode & ~0o222)
+
+
 def build_snapshot(config, tmp, previous_dir, previous):
-    """Copy the work into tmp and return {key: content id}. Files unchanged
-    since the previous snapshot are hardlinked from it."""
+    """Copy the work into tmp and return {key: content id}. A file is
+    hardlinked from the previous snapshot only when that saved copy still
+    holds exactly the current content. Hashes are of the saved copies."""
     plan = plan_files(config)
     if not plan:
         raise ToolError(
@@ -226,13 +234,23 @@ def build_snapshot(config, tmp, previous_dir, previous):
         if os.path.islink(full):
             os.symlink(os.readlink(full), dest)
             continue
-        if previous_dir and previous.get(key) == hashes[key]:
+        saved = os.path.join(previous_dir, key) if previous_dir else None
+        if (
+            saved
+            and previous.get(key) == hashes[key]
+            and os.path.isfile(saved)
+            and not os.path.islink(saved)
+            and sha256(saved) == hashes[key]
+        ):
             try:
-                os.link(os.path.join(previous_dir, key), dest)
+                os.link(saved, dest)
                 continue
             except OSError:
                 pass
         shutil.copy2(full, dest)
+        # The work may have changed since it was hashed: record what was saved.
+        hashes[key] = sha256(dest)
+        read_only(dest)
     return hashes
 
 

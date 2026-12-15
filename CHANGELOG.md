@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.2.1
+
+### Fixed
+
+- metis-v1: the wrap-up turn gets only the time left before the hard stop, and journal entries are never written in wrap-up time, so the final snapshot fits in `finalize_reserve_sec`.
+- metis-v1: sessions, snapshots and journal entries are numbered across the trial, so a second step no longer replaces the first step's snapshots.
+- metis-v1: Harbor's `resume` and `load` are declared unsupported instead of being silently ignored.
+- metis-v1: a `time_budget_sec` that leaves under 5 minutes of work is refused. Retry waits never run into the wrap-up time.
+- Paths at `/` or under `/logs`, `/proc`, `/sys` or `/dev` are refused, and `sandbox_dir` may not be in a system folder.
+- metis-v2: a file is hardlinked from the previous snapshot only if that saved copy still matches. Saved files are read-only, and hashes are of the saved copies. A failed `health.json` write is logged, not raised.
+
 ## 0.2.0
 
 ### Changed
@@ -7,7 +18,7 @@
 - The `metis` option is a mapping only. Prompts and templates are package files or inline text. Nothing is read from the host by path.
 - metis-v1 writes journal entries with a short Claude Code run in the sandbox, on the trial's key, with a timeout and its cost counted. The LiteLLM summarizer is gone.
 - metis-v1 caps the total size of host snapshots (`max_total_snapshot_mb`).
-- `host_dir` must be a relative path inside the agent log folder.
+- `host_dir` is one plain folder name in the trial folder, beside `agent/`. It is never mounted into the sandbox.
 - The summary key `graded_from_host_copy` is now `host_copy_for_separate_verifier`.
 - metis-v2 keeps its tool and config root-owned. `metis.health` always has `ok`.
 

@@ -188,6 +188,20 @@ def test_unchanged_files_are_stored_once(tmp_path):
     assert record(rec)[1]["files_changed"] == [str(work).lstrip("/") + "/run.py"]
 
 
+def test_a_saved_copy_edited_later_is_not_linked_into_new_snapshots(tmp_path):
+    work, home, rec = setup(tmp_path)
+    (work / "big.bin").write_bytes(b"original")
+    run(home, "snapshot", "--what", "a")
+    first = Path(record(rec)[0]["path"]) / str(work).lstrip("/") / "big.bin"
+    assert not os.access(first, os.W_OK) or os.geteuid() == 0  # saved read-only
+    os.chmod(first, 0o644)
+    first.write_bytes(b"tampered")  # an in-place edit of the saved copy
+    run(home, "snapshot", "--what", "b")
+    second = Path(record(rec)[1]["path"]) / str(work).lstrip("/") / "big.bin"
+    assert second.read_bytes() == b"original"
+    assert second.stat().st_ino != first.stat().st_ino
+
+
 @pytest.mark.parametrize("version", ["3.8"])
 def test_the_tool_runs_on_an_old_python(tmp_path, version):
     uv = shutil.which("uv")

@@ -53,6 +53,9 @@ PROVIDER_ERRORS = frozenset(
 )
 
 
+# Shortest turn worth starting, in seconds.
+MIN_TURN_SEC = 60.0
+
 # Stops every Claude Code process in the sandbox without pkill, which slim
 # images lack. A process matches only when one of its own arguments is the
 # claude executable (or its npm cli.js) and another is exactly the stream
@@ -119,6 +122,17 @@ class Outcome:
 
 
 class MetisV1(MetisClaudeCode):
+    # The controller runs its own sequence of Claude Code conversations, so
+    # Harbor's resume and load (which continue one given conversation) do
+    # not apply. Declaring them off makes Harbor refuse them up front.
+    capabilities = MetisClaudeCode.capabilities.model_copy(
+        update={
+            name: False
+            for name in ("resume", "load_native_trajectory", "load_atif_trajectory")
+            if name in type(MetisClaudeCode.capabilities).model_fields
+        }
+    )
+
     @staticmethod
     @override
     def name() -> str:
@@ -161,6 +175,9 @@ class MetisV1(MetisClaudeCode):
         # Rounds are numbered across the whole trial, so a second run() in the
         # same trial (a multi-step task) never reuses a file name.
         self._round_counter = 0
+        # Sessions (and so snapshots and journal entries) are also numbered
+        # across the trial, so a second run() never replaces the first run's.
+        self._session_index = 0
         self._run_rounds: list[str] = []
         self._journal_runs = 0
         self._hard_stop = float("inf")
@@ -395,6 +412,7 @@ class MetisV1(MetisClaudeCode):
         first_line: int,
         environment: BaseEnvironment,
         context: AgentContext,
+        timeout: float,
     ) -> Summary:
         """One journal entry, written by Claude Code in the sandbox.
 
@@ -417,7 +435,6 @@ class MetisV1(MetisClaudeCode):
         remote = (
             self.environment_logs_dir / "metis" / "journal-runs" / f"{name}.jsonl"
         ).as_posix()
-        timeout = max(30.0, min(cfg.timeout_sec, self._hard_stop - self._clock()))
         try:
             await asyncio.wait_for(
                 self.run_claude_code(
@@ -537,10 +554,21 @@ class MetisV1(MetisClaudeCode):
                 f"Snapshot {index} failed, keeping the previous one: {e}"
             )
         summary, summary_error = Summary(), None
-        if self.metis.summarizer.enabled and outcome.info.tool_calls > 0:
+        # A journal entry is written only in working time: the wrap-up turn
+        # and the final snapshot must never wait for one.
+        time_for_entry = self._hard_stop - self.metis.limits.wrap_up_sec - self._clock()
+        if not (self.metis.summarizer.enabled and outcome.info.tool_calls > 0):
+            pass
+        elif time_for_entry < MIN_TURN_SEC:
+            summary_error = "not written: no working time left"
+        else:
             try:
                 summary = await self._summarize(
-                    outcome.lines, outcome.first_line, environment, context
+                    outcome.lines,
+                    outcome.first_line,
+                    environment,
+                    context,
+                    timeout=min(self.metis.summarizer.timeout_sec, time_for_entry),
                 )
             except Exception as e:
                 summary_error = f"{type(e).__name__}: {e}"[:300]
@@ -619,6 +647,12 @@ class MetisV1(MetisClaudeCode):
             raise
         await self._finish(environment, stop, started, state["sessions"])
 
+    def _new_session(self, state: dict[str, int]) -> int:
+        """The next trial-wide session number, counted for this run too."""
+        self._session_index += 1
+        state["sessions"] += 1
+        return self._session_index
+
     async def _loop(
         self,
         instruction: str,
@@ -641,13 +675,12 @@ class MetisV1(MetisClaudeCode):
         await self._setup(environment)
 
         kind, prompt = "first", instruction
-        index = declines = failures = 0
+        declines = failures = 0
         while True:
             left = hard_stop - self._clock()
             if left <= lim.wrap_up_sec:
                 return "time_up"
-            index += 1
-            state["sessions"] = index
+            index = self._new_session(state)
             outcome = await self._session(
                 kind,
                 prompt,
@@ -668,16 +701,23 @@ class MetisV1(MetisClaudeCode):
             await self._record(index, kind, outcome, environment, context)
 
             if outcome.end_reason == "timed_out":
-                index += 1
-                state["sessions"] = index
-                await self._wrap_up(index, environment, context)
+                await self._wrap_up(self._new_session(state), environment, context)
                 return "time_up"
 
             if outcome.end_reason in ("provider_error", "crashed", "no_data"):
                 failures += 1
                 if failures > lim.max_retries:
                     return outcome.end_reason
-                await self._sleep(lim.retry_backoff_sec * failures)
+                # Never wait into the wrap-up time.
+                await self._sleep(
+                    max(
+                        0.0,
+                        min(
+                            lim.retry_backoff_sec * failures,
+                            hard_stop - lim.wrap_up_sec - self._clock(),
+                        ),
+                    )
+                )
                 # A second crash in a row, or no session to resume: start over
                 # from the files and the journal.
                 recover = self._session_id is None or (
@@ -745,15 +785,20 @@ class MetisV1(MetisClaudeCode):
     ) -> None:
         """The clock ran out mid-session: one short turn to leave the best
         version in place, then a last snapshot."""
-        lim = self.metis.limits
         if self._session_id is None:
+            return
+        # Only the time up to the hard stop: the final snapshot and summary
+        # run in the finalize reserve after it.
+        window = self._hard_stop - self._clock()
+        if window < MIN_TURN_SEC:
+            self._log({"session": index, "kind": "wrap_up", "skipped": "no time left"})
             return
         prompt = fill(
             self.metis.template("wrap_up"),
-            **self._fields(wrap_up=fmt_duration(lim.wrap_up_sec)),
+            **self._fields(wrap_up=fmt_duration(window)),
         )
         outcome = await self._session(
-            "wrap_up", prompt, environment, context, timeout=lim.wrap_up_sec
+            "wrap_up", prompt, environment, context, timeout=window
         )
         if outcome.end_reason == "sandbox_dead":
             self._log(

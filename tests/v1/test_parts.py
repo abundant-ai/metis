@@ -248,7 +248,7 @@ def test_journal_header_names_the_best_version_and_untried_ideas(tmp_path):
 )
 def test_settings_never_reach_host_files(override, message):
     with pytest.raises((ValueError, ValidationError), match=message):
-        settings = load_settings(override, time_budget_sec=60, deliverables="/app/m")
+        settings = load_settings(override, time_budget_sec=3600, deliverables="/app/m")
         for name in settings.templates:
             settings.template(name)
 
@@ -256,7 +256,7 @@ def test_settings_never_reach_host_files(override, message):
 def test_a_path_without_a_file_suffix_is_only_text():
     settings = load_settings(
         {"templates": {"continue": "/proc/self/environ"}},
-        time_budget_sec=60,
+        time_budget_sec=3600,
         deliverables="/app/m",
     )
     assert settings.template("continue") == "/proc/self/environ"  # never read
@@ -265,7 +265,7 @@ def test_a_path_without_a_file_suffix_is_only_text():
 def test_a_template_may_be_inline_text():
     settings = load_settings(
         {"templates": {"continue": "Keep going, {time_left} left."}},
-        time_budget_sec=60,
+        time_budget_sec=3600,
         deliverables="/app/m",
     )
     assert settings.template("continue") == "Keep going, {time_left} left."
@@ -288,3 +288,25 @@ def test_total_snapshot_size_is_capped(tmp_path):
     snap._last = Snapshot(index=3, host_path=folders[-1], sandbox_path="", tree_hash="")
     snap._prune()
     assert [p.exists() for p in folders] == [False, False, True]
+
+
+def test_a_budget_with_no_working_time_is_refused():
+    with pytest.raises(ValidationError, match="leaves"):
+        load_settings(None, time_budget_sec=900, deliverables="/app/m")
+    load_settings(None, time_budget_sec=1200, deliverables="/app/m")
+
+
+@pytest.mark.parametrize(
+    "paths",
+    [
+        {"sandbox_dir": "/logs/agent/metis"},
+        {"sandbox_dir": "/"},
+        {"sandbox_dir": "/etc/metis"},
+        {"deliverables": "/logs/agent"},
+        {"deliverables": "/proc/1"},
+    ],
+)
+def test_paths_on_shared_or_system_folders_are_refused(paths):
+    deliverables = paths.pop("deliverables", "/app/m")
+    with pytest.raises(ValidationError, match="must not"):
+        load_settings({"paths": paths}, time_budget_sec=3600, deliverables=deliverables)

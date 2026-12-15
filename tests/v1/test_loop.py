@@ -172,7 +172,7 @@ class ScriptedMetisV1(MetisV1):
     async def _kill_claude(self, environment):
         self.killed += 1
 
-    async def _summarize(self, lines, first_line, environment, context):
+    async def _summarize(self, lines, first_line, environment, context, timeout):
         return Summary(tried=[Tried(what="something")], improved=self._improved)
 
 
@@ -727,3 +727,66 @@ def test_safe_fs_refuses_links(tmp_path):
     assert read_inside(root, "a/link-file") == b"mine"
     with pytest.raises(UnsafePath):
         read_inside(root, "../outside/f")
+
+
+async def test_wrap_up_and_final_steps_fit_before_the_hard_stop(tmp_path, monkeypatch):
+    # Budget 7200 s, reserve 300 s: hard stop at 6900 s. The first session
+    # runs until 6500 s and is cut by the clock.
+    agent, env, logs = make(
+        tmp_path, [{"tools": 3, "took": 6500}, {"tools": 1, "edit": "final\n"}]
+    )
+    real_run = agent.run_claude_code
+
+    async def cut_first(prompt, environment, context, **kw):
+        await real_run(prompt, environment, context, **kw)
+        if len(agent.prompts) == 1:
+            raise TimeoutError
+
+    timeouts, summarized = [], []
+    real_session = agent._session
+
+    async def spy_session(kind, prompt, environment, context, timeout):
+        timeouts.append((kind, timeout))
+        return await real_session(kind, prompt, environment, context, timeout)
+
+    async def spy_summarize(*a, **kw):
+        summarized.append(kw.get("timeout"))
+        return Summary()
+
+    monkeypatch.setattr(agent, "run_claude_code", cut_first)
+    monkeypatch.setattr(agent, "_session", spy_session)
+    monkeypatch.setattr(agent, "_summarize", spy_summarize)
+    summary = await run(agent, env)
+    assert summary["stop_reason"] == "time_up"
+    # No journal entry is written in wrap-up time, and the wrap-up turn gets
+    # only the time left before the hard stop, not a fixed 600 s.
+    assert summarized == []
+    assert timeouts[-1] == ("wrap_up", pytest.approx(400))
+    assert journal(logs)[0]["summary_error"].startswith("not written")
+
+
+async def test_a_second_run_keeps_the_first_runs_snapshots_and_entries(tmp_path):
+    agent, env, logs = make(
+        tmp_path,
+        [
+            {"tools": 1, "edit": "run1\n"},
+            {"tools": 0},
+            {"tools": 0},
+            {"tools": 1, "edit": "run2\n"},
+            {"tools": 0},
+            {"tools": 0},
+        ],
+    )
+    await run(agent, env)
+    await run(agent, env)
+    assert [e["id"] for e in journal(logs)] == [1, 2, 3, 4, 5, 6]
+    snaps = logs.parent / "metis/snapshots"
+    assert (snaps / "001/app/method/run.py").read_text() == "run1\n"
+    assert (snaps / "004/app/method/run.py").read_text() == "run2\n"
+    assert agent._summary["sessions"] == 3  # this run's count
+
+
+def test_harbor_resume_and_load_are_declared_unsupported():
+    caps = MetisV1.capabilities
+    assert caps.resume is False
+    assert caps.load_native_trajectory is False and caps.load_atif_trajectory is False
