@@ -1,5 +1,6 @@
-"""metis-v1: Claude Code in a loop, with the clock, the snapshots and the stop
-decision owned by a small controller outside the sandbox.
+"""metis-v1: a coding agent (Claude Code, or Codex in metis-v1-codex) in a
+loop, with the clock, the snapshots and the stop decision owned by a small
+controller outside the sandbox.
 
 One cycle: run a session, snapshot the deliverable to the host, write a
 journal entry, decide, and either stop or start the next session with a
@@ -19,7 +20,7 @@ from typing import Any, override
 from harbor.environments.base import BaseEnvironment
 from harbor.models.agent.context import AgentContext
 
-from harbor_metis.base import STREAM_FILE, MetisClaudeCode, harbor_build
+from harbor_metis.base import MetisClaudeCode, harbor_build
 from harbor_metis.common import fill, save_resolved
 from harbor_metis.safe_fs import UnsafePath, read_inside, write_inside
 from harbor_metis.v1.journal import (
@@ -121,22 +122,27 @@ class Outcome:
     round_path: str | None = None
 
 
-class MetisV1(MetisClaudeCode):
-    # The controller runs its own sequence of Claude Code conversations, so
-    # Harbor's resume and load (which continue one given conversation) do
-    # not apply. Declaring them off makes Harbor refuse them up front.
-    capabilities = MetisClaudeCode.capabilities.model_copy(
+def without_resume(capabilities: Any) -> Any:
+    """The controller runs its own sequence of conversations, so Harbor's
+    resume and load (which continue one given conversation) do not apply.
+    Declaring them off makes Harbor refuse them up front."""
+    return capabilities.model_copy(
         update={
             name: False
             for name in ("resume", "load_native_trajectory", "load_atif_trajectory")
-            if name in type(MetisClaudeCode.capabilities).model_fields
+            if name in type(capabilities).model_fields
         }
     )
 
-    @staticmethod
-    @override
-    def name() -> str:
-        return "metis-v1"
+
+class V1Loop:
+    """The metis-v1 controller. It is put in front of a Metis base (see
+    base.py), which supplies `run_agent()` and the agent's stream file; the
+    agent class supplies the engine hooks at the end of this class."""
+
+    # Flags for the journal writer's run: it reads files only and must not
+    # leave a conversation behind.
+    SUMMARIZER_FLAGS: list[str] = []
 
     def __init__(self, logs_dir: Path, *args: Any, **kwargs: Any):
         super().__init__(logs_dir, *args, **kwargs)
@@ -191,20 +197,35 @@ class MetisV1(MetisClaudeCode):
         # let a run overshoot its budget by half an hour.
         self._clock = time.time
         self._sleep = asyncio.sleep
-        window = self.metis.compaction.window_tokens or self._model_context_tokens()
-        if window:
-            # Compact only when the context is really about to overflow.
-            self.set_claude_env("CLAUDE_CODE_AUTO_COMPACT_WINDOW", str(window))
+        self._configure_compaction(self.metis.compaction.window_tokens)
+
+    # ------------------------------------------------------------ engine hooks
+
+    def _configure_compaction(self, window_tokens: int | None) -> None:
+        """Apply `compaction.window_tokens` (None: the engine's default)."""
+        raise NotImplementedError
+
+    def _parse(self, lines: list[str]) -> SessionInfo:
+        """What one session did, from its slice of the stream file."""
+        raise NotImplementedError
+
+    def _digest(self, lines: list[str], first_line: int, max_chars: int) -> str:
+        """The session as text for the journal writer."""
+        raise NotImplementedError
+
+    def _estimate_cost(self, info: SessionInfo) -> float | None:
+        """A cost estimate from the session's token usage."""
+        raise NotImplementedError
+
+    async def _kill_agent(self, environment: BaseEnvironment) -> None:
+        """Stop the coding agent after a timeout, so the next session never
+        runs alongside it."""
+        raise NotImplementedError
+
+    async def _setup_engine(self, environment: BaseEnvironment) -> None:
+        """Engine files in the sandbox before the first session."""
 
     # ------------------------------------------------------------ small parts
-
-    def _model_context_tokens(self) -> int | None:
-        try:
-            import litellm
-
-            return int(litellm.get_model_info(self.model_name)["max_input_tokens"])
-        except Exception:
-            return None
 
     @property
     def _journal_sandbox_path(self) -> str:
@@ -218,15 +239,13 @@ class MetisV1(MetisClaudeCode):
         }
 
     def _cost(self) -> float:
-        """The larger of Claude Code's reported totals and our own estimate,
+        """The larger of the agent's reported totals and our own estimate,
         so the cost cap holds even when a session was cut short."""
         return max(sum(self._costs.values()), self._cost_estimate)
 
-    @override
     def metis_report(self) -> dict[str, Any]:
         return self._summary
 
-    @override
     def reported_cost_usd(self) -> float | None:
         """The controller's own total over every session. Harbor reads cost
         from the stream file, and some versions take only its first result."""
@@ -247,17 +266,17 @@ class MetisV1(MetisClaudeCode):
         except Exception:
             return False
 
-    async def _kill_claude(self, environment: BaseEnvironment) -> None:
-        """Stop Claude Code after a timeout, so the next session never runs
-        alongside it."""
+    async def _run_kill_script(
+        self, environment: BaseEnvironment, script: str, what: str
+    ) -> None:
         try:
             result = await asyncio.wait_for(
-                environment.exec(KILL_CLAUDE, user="root"), timeout=60
+                environment.exec(script, user="root"), timeout=60
             )
             if result.return_code != 0:
-                self.logger.error("Claude Code is still running after SIGKILL")
+                self.logger.error(f"{what} is still running after SIGKILL")
         except Exception as e:
-            self.logger.error(f"Could not stop Claude Code: {e}")
+            self.logger.error(f"Could not stop {what}: {e}")
 
     def _next_round(self) -> str:
         """A new round file's sandbox path. It is collected with the agent
@@ -298,10 +317,10 @@ class MetisV1(MetisClaudeCode):
     async def _collect_round(
         self, environment: BaseEnvironment, remote: str | None = None
     ) -> tuple[str, list[str]]:
-        """Move the stream Claude Code just wrote into a file of its own and
+        """Move the stream the agent just wrote into a file of its own and
         read it. Each round therefore starts from no stream file, whether
         Harbor appends to it or overwrites it. Runs as the agent user, so the
-        files keep the owner Claude Code writes them as."""
+        files keep the owner the agent writes them as."""
         if remote is None:
             remote = self._next_round()
         stream = shlex.quote(self.sandbox_stream)
@@ -333,7 +352,7 @@ class MetisV1(MetisClaudeCode):
                     self.logger.warning(f"Skipped round {rel}: {e}")
                     text = ""
                 parts.append(text if not text or text.endswith("\n") else text + "\n")
-            write_inside(logs, STREAM_FILE, "".join(parts).encode())
+            write_inside(logs, self.STREAM_FILE, "".join(parts).encode())
             return
         files = " ".join(shlex.quote(r) for r in self._run_rounds)
         try:
@@ -355,20 +374,16 @@ class MetisV1(MetisClaudeCode):
         await environment.upload_file(local, remote)
 
     async def _setup(self, environment: BaseEnvironment) -> None:
-        """The Metis folder in the sandbox, and a hook that points the agent
-        back to its journal after a compaction."""
-        config_dir = (self.environment_logs_dir / "sessions").as_posix()
-        pointer_path = f"{self._sandbox_dir}/pointer.md"
+        """The Metis folder in the sandbox, with the journal and the pointer
+        to it, then the engine's own files."""
         await environment.exec(
-            f"mkdir -p {shlex.quote(self._snapshotter.sandbox_dir)} "
-            f"{shlex.quote(config_dir)}",
-            user="root",
+            f"mkdir -p {shlex.quote(self._snapshotter.sandbox_dir)}", user="root"
         )
         await self._put_text(
             environment,
             "pointer.md",
             fill(self.metis.template("pointer"), **self._fields()) + "\n",
-            pointer_path,
+            self._pointer_path,
         )
         await self._put_text(
             environment,
@@ -376,35 +391,11 @@ class MetisV1(MetisClaudeCode):
             self._journal.dump(),
             self._journal_sandbox_path,
         )
-        hooks = {
-            "hooks": {
-                "SessionStart": [
-                    {
-                        "matcher": "compact",
-                        "hooks": [
-                            {
-                                "type": "command",
-                                "command": f"cat {shlex.quote(pointer_path)}",
-                            }
-                        ],
-                    }
-                ]
-            }
-        }
-        exists = await environment.exec(
-            f"test -e {shlex.quote(config_dir)}/settings.json", user="root"
-        )
-        if exists.return_code == 0:
-            self.logger.warning(
-                "Claude settings.json exists; compaction hook not added"
-            )
-        else:
-            await self._put_text(
-                environment,
-                "claude-settings.json",
-                json.dumps(hooks, indent=2),
-                f"{config_dir}/settings.json",
-            )
+        await self._setup_engine(environment)
+
+    @property
+    def _pointer_path(self) -> str:
+        return f"{self._sandbox_dir}/pointer.md"
 
     async def _summarize(
         self,
@@ -414,12 +405,12 @@ class MetisV1(MetisClaudeCode):
         context: AgentContext,
         timeout: float,
     ) -> Summary:
-        """One journal entry, written by Claude Code in the sandbox.
+        """One journal entry, written by the coding agent in the sandbox.
 
         It runs on the trial's own model, key, gateway and network policy,
-        so its cost is metered like the rest of the run. It can only read
-        files, keeps no session (so `--continue` still finds the work
-        conversation), and its stream is kept apart from the rounds.
+        so its cost is metered like the rest of the run. It keeps no session
+        (SUMMARIZER_FLAGS), so the work conversation is still the one to
+        continue, and its stream is kept apart from the rounds.
         """
         cfg = self.metis.summarizer
         self._journal_runs += 1
@@ -428,7 +419,7 @@ class MetisV1(MetisClaudeCode):
             self.metis.template("summarizer"),
             previous=(self._journal.dump()[-20000:] if self._journal.entries else "")
             or "(none)",
-            transcript=digest(lines, first_line, cfg.max_chars),
+            transcript=self._digest(lines, first_line, cfg.max_chars),
         )
         brief = f"{self._sandbox_dir}/journal-input/{name}.md"
         await self._put_text(environment, f"journal-input/{name}.md", prompt, brief)
@@ -437,26 +428,26 @@ class MetisV1(MetisClaudeCode):
         ).as_posix()
         try:
             await asyncio.wait_for(
-                self.run_claude_code(
+                self.run_agent(
                     f"Read {brief}. It holds your instructions and one work "
                     "session. Follow the instructions and reply with the JSON "
-                    "object only.",
+                    "object only. Do not change any file.",
                     environment,
                     context,
                     templated=False,
-                    one_off_flags=["--no-session-persistence", "--tools", "Read"],
+                    one_off_flags=list(self.SUMMARIZER_FLAGS),
                 ),
                 timeout=timeout,
             )
         except TimeoutError:
-            await self._kill_claude(environment)
+            await self._kill_agent(environment)
             raise
         finally:
             _, out = await self._collect_round(environment, remote)
-            info = parse_session(out)
+            info = self._parse(out)
             if info.cost_usd is not None:
                 self._costs[info.session_id or f"journal-{name}"] = info.cost_usd
-            self._cost_estimate += estimate_cost(info.usage, self.model_name) or 0.0
+            self._cost_estimate += self._estimate_cost(info) or 0.0
         text = str((info.result or {}).get("result") or "")
         return parse_summary(text)
 
@@ -474,7 +465,7 @@ class MetisV1(MetisClaudeCode):
         resume = kind in ("resume", "wrap_up")
         try:
             await asyncio.wait_for(
-                self.run_claude_code(
+                self.run_agent(
                     prompt,
                     environment,
                     context,
@@ -485,7 +476,7 @@ class MetisV1(MetisClaudeCode):
             )
         except TimeoutError:
             end_reason = "timed_out"
-            await self._kill_claude(environment)
+            await self._kill_agent(environment)
         except Exception as e:
             error = f"{type(e).__name__}: {e}"[:500]
             end_reason = (
@@ -501,7 +492,7 @@ class MetisV1(MetisClaudeCode):
                     "sandbox_dead", started=started, ended=now_iso(), error=str(e)[:300]
                 )
             self.logger.warning(f"Could not read the session stream: {e}")
-        info = parse_session(lines)
+        info = self._parse(lines)
         if (
             end_reason == "model_stopped"
             and info.result is None
@@ -511,7 +502,7 @@ class MetisV1(MetisClaudeCode):
             end_reason = "no_data"
             self._rounds_without_data += 1
         if info.hit_turn_limit:
-            # Claude Code exits non-zero at its turn limit; that is a normal
+            # Claude Code exits non-zero at its turn limit, which is a normal
             # stop, not a failure.
             end_reason, error = "model_stopped", None
         elif end_reason == "model_stopped" and info.errored:
@@ -531,7 +522,7 @@ class MetisV1(MetisClaudeCode):
             self._session_id = None
         if info.cost_usd is not None:
             self._costs[info.session_id] = info.cost_usd
-        self._cost_estimate += estimate_cost(info.usage, self.model_name) or 0.0
+        self._cost_estimate += self._estimate_cost(info) or 0.0
         self._models.update(info.models)
         return Outcome(
             end_reason, info, started, now_iso(), lines, 1, error, round_path
@@ -624,7 +615,6 @@ class MetisV1(MetisClaudeCode):
 
     # ------------------------------------------------------------------- loop
 
-    @override
     async def run(
         self, instruction: str, environment: BaseEnvironment, context: AgentContext
     ) -> None:
@@ -806,3 +796,85 @@ class MetisV1(MetisClaudeCode):
             )
             return
         await self._record(index, "wrap_up", outcome, environment, context)
+
+
+class MetisV1(V1Loop, MetisClaudeCode):
+    """metis-v1 on Claude Code."""
+
+    capabilities = without_resume(MetisClaudeCode.capabilities)
+    SUMMARIZER_FLAGS = ["--no-session-persistence", "--tools", "Read"]
+
+    @staticmethod
+    @override
+    def name() -> str:
+        return "metis-v1"
+
+    @override
+    def _configure_compaction(self, window_tokens: int | None) -> None:
+        window = window_tokens or self._model_context_tokens()
+        if window:
+            # Compact only when the context is really about to overflow.
+            self.set_claude_env("CLAUDE_CODE_AUTO_COMPACT_WINDOW", str(window))
+
+    def _model_context_tokens(self) -> int | None:
+        try:
+            import litellm
+
+            return int(litellm.get_model_info(self.model_name)["max_input_tokens"])
+        except Exception:
+            return None
+
+    @override
+    def _parse(self, lines: list[str]) -> SessionInfo:
+        return parse_session(lines)
+
+    @override
+    def _digest(self, lines: list[str], first_line: int, max_chars: int) -> str:
+        return digest(lines, first_line, max_chars)
+
+    @override
+    def _estimate_cost(self, info: SessionInfo) -> float | None:
+        return estimate_cost(info.usage, self.model_name)
+
+    @override
+    async def _kill_agent(self, environment: BaseEnvironment) -> None:
+        await self._kill_claude(environment)
+
+    async def _kill_claude(self, environment: BaseEnvironment) -> None:
+        await self._run_kill_script(environment, KILL_CLAUDE, "Claude Code")
+
+    @override
+    async def _setup_engine(self, environment: BaseEnvironment) -> None:
+        """A hook that points the agent back to its journal after a
+        compaction, in Claude Code's config folder."""
+        config_dir = (self.environment_logs_dir / "sessions").as_posix()
+        await environment.exec(f"mkdir -p {shlex.quote(config_dir)}", user="root")
+        hooks = {
+            "hooks": {
+                "SessionStart": [
+                    {
+                        "matcher": "compact",
+                        "hooks": [
+                            {
+                                "type": "command",
+                                "command": f"cat {shlex.quote(self._pointer_path)}",
+                            }
+                        ],
+                    }
+                ]
+            }
+        }
+        exists = await environment.exec(
+            f"test -e {shlex.quote(config_dir)}/settings.json", user="root"
+        )
+        if exists.return_code == 0:
+            self.logger.warning(
+                "Claude settings.json exists; compaction hook not added"
+            )
+        else:
+            await self._put_text(
+                environment,
+                "claude-settings.json",
+                json.dumps(hooks, indent=2),
+                f"{config_dir}/settings.json",
+            )

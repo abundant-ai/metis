@@ -1,7 +1,8 @@
 """What metis-v1 and metis-v2 share.
 
-- MetisOptions: the agent options both accept (`metis`, `time_budget_sec`,
-  `deliverables`) on top of Claude Code's own.
+- MetisOptions, MetisCodexOptions: the agent options Metis accepts
+  (`metis`, `time_budget_sec`, `deliverables`) on top of Claude Code's or
+  Codex's own.
 - load_layers: defaults.yaml, then the `metis` mapping, then the direct
   kwargs, with one merge rule for both versions.
 - prompt_text: a prompt or template given inline or as a file shipped in the
@@ -20,13 +21,14 @@ from typing import Any
 
 import yaml
 from harbor.agents.installed.claude_code import ClaudeCodeOptions
+from harbor.agents.installed.codex import CodexOptions
 from pydantic import Field
 
 from harbor_metis.safe_fs import write_inside
 
 
-class MetisOptions(ClaudeCodeOptions):
-    """Claude Code's options plus Metis's own (see each version's defaults.yaml)."""
+class _MetisFields:
+    """Metis's own options, the same on every base."""
 
     metis: dict[str, Any] | None = Field(
         default=None, description="Metis settings: a mapping over defaults.yaml."
@@ -37,6 +39,22 @@ class MetisOptions(ClaudeCodeOptions):
     deliverables: str | list[str] | None = Field(
         default=None, description="Graded sandbox folders, comma-separated."
     )
+
+
+class MetisOptions(ClaudeCodeOptions):
+    """Claude Code's options plus Metis's own (see each version's defaults.yaml)."""
+
+    metis: dict[str, Any] | None = _MetisFields.metis
+    time_budget_sec: float | None = _MetisFields.time_budget_sec
+    deliverables: str | list[str] | None = _MetisFields.deliverables
+
+
+class MetisCodexOptions(CodexOptions):
+    """Codex's options plus Metis's own."""
+
+    metis: dict[str, Any] | None = _MetisFields.metis
+    time_budget_sec: float | None = _MetisFields.time_budget_sec
+    deliverables: str | list[str] | None = _MetisFields.deliverables
 
 
 def deep_merge(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any]:

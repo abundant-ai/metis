@@ -1,38 +1,47 @@
 """The only place Metis touches Harbor.
 
+Metis runs on Harbor's Claude Code agent (MetisClaudeCode) or on its Codex
+agent (MetisCodex). Both give the agents the same few calls: `run_agent()`
+for one run of the coding agent, `sandbox_stream` for the file Harbor tees
+its JSON output to, and the reporting hooks in MetisHooks.
+
 Harbor's Claude Code agent differs between versions: Oddish's workers run one
 Harbor, local runs have used another. They build the Claude Code command line
 differently (only one has `_build_claude_command`), one appends to
 claude-code.txt on a resumed run while the other overwrites it, and they name
-the conversation to resume differently. Metis therefore uses only what every
+the conversation to resume differently. Harbor's Codex agent resumes with
+`codex exec resume --last` on the Oddish Harbor and by an id it keeps in
+`_loaded_session_id` on newer ones. Metis therefore uses only what every
 supported version has:
 
 - `options_model`, for Metis's own options,
-- `build_cli_flags()`, for extra Claude Code flags,
+- `build_cli_flags()`, for extra flags,
 - `configure()`, `run()`, `render_instruction()`, `exec_as_agent()`,
 - `populate_context_post_run()`, for what Metis reports with the trial.
 
-It also sets a few private attributes, listed in HARBOR_PRIVATE_ATTRIBUTES.
-tests/test_harbor.py checks that each still exists and still has the effect
-Metis relies on, so a Harbor upgrade that changes one fails the tests rather
-than a trial.
+It also sets a few private attributes, listed in HARBOR_PRIVATE_ATTRIBUTES
+and HARBOR_CODEX_PRIVATE_ATTRIBUTES. tests/test_harbor.py checks that each
+still exists and still has the effect Metis relies on, so a Harbor upgrade
+that changes one fails the tests rather than a trial.
 
-Both agents subclass MetisClaudeCode. Nothing else in Metis touches Harbor's
-agent internals.
+Nothing else in Metis touches Harbor's agent internals.
 """
 
 import json
 from importlib import metadata
-from typing import Any, override
+from typing import Any
 
 from harbor.agents.installed.claude_code import ClaudeCode
+from harbor.agents.installed.codex import Codex
 from harbor.environments.base import BaseEnvironment
 from harbor.models.agent.context import AgentContext
 
-from harbor_metis.common import MetisOptions
+from harbor_metis.common import MetisCodexOptions, MetisOptions
 
 # Where Harbor tees Claude Code's stream-json output, under the agent log dir.
 STREAM_FILE = "claude-code.txt"
+# Where Harbor tees `codex exec --json` output, under the agent log dir.
+CODEX_STREAM_FILE = "codex.txt"
 
 # Private ClaudeCode attributes Metis sets, and why. Every supported Harbor
 # has these.
@@ -45,6 +54,16 @@ HARBOR_PRIVATE_ATTRIBUTES = {
 # Versions without it continue the latest conversation, which is the same one
 # here because runs are strictly one after another.
 HARBOR_OPTIONAL_RESUME_ID = "_resume_session_id"
+
+# The same for Harbor's Codex agent. Every supported Harbor has these.
+HARBOR_CODEX_PRIVATE_ATTRIBUTES = {
+    "_resume": "run() runs `codex exec resume` when it is true",
+    "_prompt_template_path": "run() renders the prompt through it when set",
+}
+# Set only on Harbor versions that have it: `codex exec resume <id>`. Older
+# versions resume `--last`: the newest conversation in the session files
+# Harbor copies back from `<agent logs>/sessions`.
+HARBOR_CODEX_OPTIONAL_RESUME_ID = "_loaded_session_id"
 
 
 def harbor_build() -> dict[str, Any]:
@@ -82,27 +101,19 @@ def init_event(lines: list[str]) -> dict[str, Any] | None:
     return None
 
 
-class MetisClaudeCode(ClaudeCode):
-    """Harbor's Claude Code agent, reached only through stable hooks."""
+class MetisHooks:
+    """What every Metis base adds to its Harbor agent: extra CLI flags, and
+    the cost and report Metis writes after Harbor's own. It comes before the
+    Harbor agent in the bases, so these methods override the agent's."""
 
-    options_model = MetisOptions
-    options: MetisOptions
-
-    def __init__(self, *args: Any, **kwargs: Any):
-        super().__init__(*args, **kwargs)
-        self._resumes_by_id = hasattr(self, HARBOR_OPTIONAL_RESUME_ID)
-        self._one_off_flags: list[str] = []
+    STREAM_FILE = STREAM_FILE
+    _one_off_flags: list[str]
 
     # ------------------------------------------------------------ for agents
 
     def extra_cli_flags(self) -> list[str]:
-        """Already shell-quoted flags to add to every Claude Code run."""
+        """Already shell-quoted flags to add to every run."""
         return []
-
-    def set_claude_env(self, name: str, value: str) -> None:
-        """An environment variable for every Claude Code run, unless the
-        trial already sets it."""
-        self._resolved_env_vars.setdefault(name, value)
 
     def metis_report(self) -> dict[str, Any]:
         """What the agent adds to the trial's metadata under `metis`."""
@@ -114,8 +125,52 @@ class MetisClaudeCode(ClaudeCode):
 
     @property
     def sandbox_stream(self) -> str:
-        """Claude Code's stream-json output in the sandbox."""
-        return (self.environment_logs_dir / STREAM_FILE).as_posix()
+        """The coding agent's JSON output in the sandbox."""
+        logs = self.environment_logs_dir  # type: ignore[attr-defined]
+        return (logs / self.STREAM_FILE).as_posix()
+
+    # ------------------------------------------------------- Harbor's hooks
+
+    def build_cli_flags(self) -> str:
+        parts = [
+            super().build_cli_flags(),  # type: ignore[misc]
+            *self.extra_cli_flags(),
+            *self._one_off_flags,
+        ]
+        return " ".join(part for part in parts if part)
+
+    def populate_context_post_run(self, context: AgentContext) -> None:
+        """Harbor fills tokens, cost and the trajectory only into an empty
+        context, so Metis adds its part after that."""
+        super().populate_context_post_run(context)  # type: ignore[misc]
+        cost = self.reported_cost_usd()
+        if cost is not None:
+            context.cost_usd = cost
+        report = self.metis_report()
+        if report:
+            context.metadata = {**(context.metadata or {}), "metis": report}
+
+
+class MetisClaudeCode(MetisHooks, ClaudeCode):
+    """Harbor's Claude Code agent, reached only through stable hooks."""
+
+    STREAM_FILE = STREAM_FILE
+    options_model = MetisOptions
+    options: MetisOptions
+
+    def __init__(self, *args: Any, **kwargs: Any):
+        super().__init__(*args, **kwargs)
+        self._resumes_by_id = hasattr(self, HARBOR_OPTIONAL_RESUME_ID)
+        self._one_off_flags: list[str] = []
+
+    def set_claude_env(self, name: str, value: str) -> None:
+        """An environment variable for every Claude Code run, unless the
+        trial already sets it."""
+        self._resolved_env_vars.setdefault(name, value)
+
+    async def run_agent(self, *args: Any, **kwargs: Any) -> None:
+        """One run of the coding agent (see run_claude_code)."""
+        await self.run_claude_code(*args, **kwargs)
 
     async def run_claude_code(
         self,
@@ -151,25 +206,60 @@ class MetisClaudeCode(ClaudeCode):
             self._prompt_template_path = template
             self._one_off_flags = []
 
-    # ------------------------------------------------------- Harbor's hooks
 
-    @override
-    def build_cli_flags(self) -> str:
-        parts = [
-            super().build_cli_flags(),
-            *self.extra_cli_flags(),
-            *self._one_off_flags,
-        ]
-        return " ".join(part for part in parts if part)
+class MetisCodex(MetisHooks, Codex):
+    """Harbor's Codex agent, reached only through stable hooks."""
 
-    @override
-    def populate_context_post_run(self, context: AgentContext) -> None:
-        """Harbor fills tokens, cost and the trajectory only into an empty
-        context, so Metis adds its part after that."""
-        super().populate_context_post_run(context)
-        cost = self.reported_cost_usd()
-        if cost is not None:
-            context.cost_usd = cost
-        report = self.metis_report()
-        if report:
-            context.metadata = {**(context.metadata or {}), "metis": report}
+    STREAM_FILE = CODEX_STREAM_FILE
+    options_model = MetisCodexOptions
+    options: MetisCodexOptions
+
+    def __init__(self, *args: Any, **kwargs: Any):
+        super().__init__(*args, **kwargs)
+        self._resumes_by_id = hasattr(self, HARBOR_CODEX_OPTIONAL_RESUME_ID)
+        self._one_off_flags: list[str] = []
+
+    async def run_agent(self, *args: Any, **kwargs: Any) -> None:
+        """One run of the coding agent (see run_codex)."""
+        await self.run_codex(*args, **kwargs)
+
+    async def run_codex(
+        self,
+        prompt: str,
+        environment: BaseEnvironment,
+        context: AgentContext,
+        *,
+        resume_session: str | None = None,
+        templated: bool = True,
+        one_off_flags: list[str] | None = None,
+    ) -> None:
+        """One `codex exec` through Harbor's own run(), so auth, env, network
+        policy and logging stay Harbor's. The arguments mean what they mean
+        for `MetisClaudeCode.run_claude_code`.
+
+        Harbor copies Codex's session files to `<agent logs>/sessions` after
+        each run, replacing what was there, and copies them back before a
+        resume. A run that must leave the conversation to continue in place
+        passes `--ephemeral`, which writes no session files at all.
+
+        A platform may put its own Codex wrapper after MetisCodex in the
+        bases (as Oddish does, to keep the API key outside the sandbox). Each
+        session then runs through that wrapper's run().
+        """
+        template = self._prompt_template_path
+        self._one_off_flags = list(one_off_flags or [])
+        if not templated:
+            self._prompt_template_path = None
+        self._resume = resume_session is not None
+        if self._resumes_by_id:
+            setattr(self, HARBOR_CODEX_OPTIONAL_RESUME_ID, resume_session)
+        try:
+            # The next run() after Metis's own classes: Harbor's Codex, or a
+            # wrapper a platform puts between them (Oddish's key forwarder).
+            await super().run(prompt, environment, context)
+        finally:
+            self._resume = False
+            if self._resumes_by_id:
+                setattr(self, HARBOR_CODEX_OPTIONAL_RESUME_ID, None)
+            self._prompt_template_path = template
+            self._one_off_flags = []

@@ -176,3 +176,137 @@ def test_v2_tool_files_stay_root_owned(tmp_path):
     assert "a+rwX" not in script
     assert "chmod 644 /metis/config.json /logs/agent/metis/state.json" in script
     assert "chmod 1777 /metis/snapshots /metis/work /logs/agent/metis" in script
+
+
+# ------------------------------------------------------------------- Codex
+
+
+def make_codex(tmp_path, **kwargs):
+    from harbor_metis import MetisV1Codex
+
+    return MetisV1Codex(
+        logs_dir=tmp_path / "agent",
+        model_name="openai/gpt-4o",
+        deliverables="/app/method",
+        time_budget_sec=3600,
+        **kwargs,
+    )
+
+
+class CodexEnv(RecordingEnv):
+    """Answers Harbor's uid/gid probe for the Codex home."""
+
+    async def exec(self, command, **kwargs):
+        self.commands.append(command)
+        out = "\nCODEX_RUNTIME_ID 1000 1000\n" if "CODEX_RUNTIME_ID" in command else ""
+        return SimpleNamespace(return_code=0, stdout=out, stderr="")
+
+
+async def codex_command(agent, monkeypatch, **kwargs) -> str:
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
+    env = CodexEnv()
+    await agent.run_codex("task", env, SimpleNamespace(metadata=None), **kwargs)
+    found = [c for c in env.commands if "codex exec" in c]
+    assert len(found) == 1, env.commands
+    return found[0]
+
+
+async def test_codex_resume_continues_and_a_new_run_does_not(tmp_path, monkeypatch):
+    agent = make_codex(tmp_path)
+    fresh = await codex_command(agent, monkeypatch)
+    assert "codex exec resume" not in fresh
+    resumed = await codex_command(agent, monkeypatch, resume_session="t-1")
+    # The Oddish Harbor resumes the newest conversation, newer ones the id.
+    assert "codex exec resume --last " in resumed or "codex exec resume t-1 " in resumed
+    again = await codex_command(agent, monkeypatch)
+    assert "resume" not in again.split("--json")[0]
+
+
+async def test_codex_journal_run_is_ephemeral_and_untemplated(tmp_path, monkeypatch):
+    template = tmp_path / "t.j2"
+    template.write_text("PREFIX {{ instruction }}")
+    agent = make_codex(tmp_path, prompt_template_path=str(template))
+    journal = await codex_command(
+        agent, monkeypatch, templated=False, one_off_flags=["--ephemeral"]
+    )
+    assert "--ephemeral" in journal and "PREFIX" not in journal
+    work = await codex_command(agent, monkeypatch)
+    assert "--ephemeral" not in work and "PREFIX task" in work
+
+
+async def test_codex_private_attributes_still_do_what_metis_needs(tmp_path):
+    from harbor_metis.base import HARBOR_CODEX_PRIVATE_ATTRIBUTES
+
+    agent = make_codex(tmp_path)
+    for name in HARBOR_CODEX_PRIVATE_ATTRIBUTES:
+        assert hasattr(agent, name), f"Harbor no longer has {name}"
+
+
+def test_codex_kill_script_stops_codex_and_not_itself(tmp_path):
+    import shutil
+    import subprocess
+    import time
+
+    from harbor_metis.v1.codex import KILL_CODEX
+
+    if not shutil.which("python3") or not Path("/proc/self/cmdline").exists():
+        pytest.skip("needs /proc and python3")
+    sleeper = ["python3", "-c", "import time; time.sleep(120)"]
+    launcher = subprocess.Popen(
+        [*sleeper, "/usr/lib/node_modules/@openai/codex/bin/codex.js", "exec", "--json"]
+    )
+    native = subprocess.Popen([*sleeper, "/opt/codex/codex", "exec", "--json"])
+    # Mentions codex but is not a codex exec --json run.
+    bystanders = [
+        subprocess.Popen([*sleeper, "codex", "login"]),
+        subprocess.Popen([*sleeper, "codex exec --json"]),
+        subprocess.Popen(sleeper),
+    ]
+    try:
+        time.sleep(0.5)
+        done = subprocess.run(["sh", "-c", KILL_CODEX], capture_output=True, timeout=60)
+        assert done.returncode == 0
+        assert launcher.wait(timeout=10) is not None
+        assert native.wait(timeout=10) is not None
+        assert all(p.poll() is None for p in bystanders)
+    finally:
+        for p in (launcher, native, *bystanders):
+            if p.poll() is None:
+                p.kill()
+
+
+def test_codex_report_and_cost_reach_the_context(tmp_path):
+    agent = make_codex(tmp_path)
+    agent._summary = {"stop_reason": "declined"}
+    agent._cost_estimate = 1.5
+    context = SimpleNamespace(metadata=None, cost_usd=None)
+    agent.populate_context_post_run(context)
+    assert context.cost_usd == 1.5
+    assert context.metadata["metis"]["stop_reason"] == "declined"
+
+
+async def test_codex_sessions_run_through_a_platform_wrapper(tmp_path, monkeypatch):
+    """A platform's Codex wrapper placed after Metis in the bases (as Oddish
+    does for its key forwarder) wraps every session."""
+    from harbor.agents.installed.codex import Codex
+
+    from harbor_metis import MetisV1Codex
+
+    seen = []
+
+    class Wrapper(Codex):
+        async def run(self, instruction, environment, context):
+            seen.append(instruction)
+            await super().run(instruction, environment, context)
+
+    class Platform(MetisV1Codex, Wrapper):
+        pass
+
+    agent = Platform(
+        logs_dir=tmp_path / "agent",
+        model_name="openai/gpt-4o",
+        deliverables="/app/method",
+        time_budget_sec=3600,
+    )
+    await codex_command(agent, monkeypatch, resume_session="t")
+    assert seen == ["task"]
