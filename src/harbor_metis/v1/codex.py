@@ -37,7 +37,8 @@ from typing import Any, override
 from harbor.environments.base import BaseEnvironment
 
 from harbor_metis.base import MetisCodex
-from harbor_metis.v1.agent import V1Loop, without_resume
+from harbor_metis.common import without_resume
+from harbor_metis.v1.agent import V1Loop
 from harbor_metis.v1.codex_stream import (
     digest_codex,
     estimate_codex_cost,

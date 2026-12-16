@@ -9,6 +9,7 @@
   package. Settings never name other files: they arrive from whoever submits
   the trial, and the agent object is built on the worker host.
 - fill: put values into a template without failing on other braces.
+- without_resume: Harbor capabilities with resume and load declared off.
 - check_paths: the sandbox path checks both versions need.
 - save_resolved: the record of what a trial actually ran with.
 """
@@ -63,6 +64,19 @@ class MetisCodexOptions(CodexOptions):
     metis: dict[str, Any] | None = _MetisFields.metis
     time_budget_sec: float | None = _MetisFields.time_budget_sec
     deliverables: str | list[str] | None = _MetisFields.deliverables
+
+
+def without_resume(capabilities: Any) -> Any:
+    """Harbor's resume and load continue one given conversation. Declaring
+    them off makes Harbor refuse them up front, for agents that run several
+    conversations themselves."""
+    return capabilities.model_copy(
+        update={
+            name: False
+            for name in ("resume", "load_native_trajectory", "load_atif_trajectory")
+            if name in type(capabilities).model_fields
+        }
+    )
 
 
 def deep_merge(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any]:

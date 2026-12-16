@@ -7,6 +7,7 @@ Harnesses for long research tasks, as [Harbor](https://github.com/abundant-ai/ha
 | `metis-v1` | `harbor_metis:MetisV1` | A controller outside the sandbox runs Claude Code in a loop. It keeps snapshots and a journal on the host and decides when the run ends. |
 | `metis-v1-codex` | `harbor_metis:MetisV1Codex` | The metis-v1 controller running OpenAI's Codex instead of Claude Code. |
 | `metis-v2` | `harbor_metis:MetisV2` | Plain Claude Code plus two commands (`snapshot`, `snapshots`) and two subagents (`explorer`, `digger`). The model decides when it is done. |
+| `metis-v2-codex` | `harbor_metis:MetisV2Codex` | metis-v2 on plain Codex. |
 
 ## metis-v1
 
@@ -44,6 +45,17 @@ On Oddish, submit agent `codex` with import path `harbor_metis:MetisV1Codex` and
 
 A short note in Claude Code's system prompt tells the model these exist. See [`prompts/`](src/harbor_metis/v2/prompts).
 
+### metis-v2-codex
+
+The same commands, note, subagent prompts and settings on one plain `codex exec`. What differs from Claude Code:
+
+- The note is passed as Codex's `developer_instructions`. Codex tells its model not to start subagents unless asked, and drops the ones still running when the model stops. A short extra note (`codex_note`) therefore asks for them and says to wait for their reports.
+- Each subagent is a Codex agent role, a root-owned file in the Metis folder. Codex cannot limit a role's tools, so `tools` must stay `null`.
+- `metis.health` reports roles Codex refused and how many subagents of each role were started.
+- Metis sums tokens over the main conversation and every subagent, and prices them at LiteLLM's base rates (or `pricing_model`'s). Harbor's own total is empty when one subagent was stopped before its first reply.
+- Harbor's `resume` and `load` are declared unsupported. Some Harbor versions resume the newest conversation, which can be a subagent's.
+- There is no controller, so the run ends when the model stops, however much time is left.
+
 ## Run it
 
 ```bash
@@ -54,7 +66,7 @@ harbor run -p <task dir> -a harbor_metis:MetisV2 -m anthropic/claude-opus-5-5 \
   --ak deliverables=/app/method --ak time_budget_sec=72000
 ```
 
-On Oddish, submit agent `claude-code` with the import path above (agent `codex` for `MetisV1Codex`, see above). Oddish registers the Claude classes as Claude Code, so its key, network and redaction handling apply. It fills `deliverables` from the task's artifacts and `time_budget_sec` from the agent timeout if they are not given.
+On Oddish, submit agent `claude-code` with the import path above (agent `codex` for `MetisV1Codex` and `MetisV2Codex`, with an OpenAI model). Oddish registers the Claude classes as Claude Code, so its key, network and redaction handling apply. It fills `deliverables` from the task's artifacts and `time_budget_sec` from the agent timeout if they are not given.
 
 | Option | metis-v1 | metis-v2 |
 |---|---|---|
@@ -74,7 +86,7 @@ src/harbor_metis/
   v1/              agent.py (the controller and metis-v1), codex.py and
                    codex_stream.py (metis-v1-codex), journal, sessions,
                    snapshots, settings, defaults.yaml, templates/
-  v2/              agent.py, settings, defaults.yaml, prompts/,
+  v2/              agent.py, codex.py (metis-v2-codex), settings, defaults.yaml, prompts/,
                    tools/metis_tool.py (runs in the sandbox)
 tests/             test_common.py, test_harbor.py, v1/, v2/
 ```
@@ -90,8 +102,8 @@ Oddish's workers and local runs have used different Harbor versions, and their C
 - Claude Code is stopped by a `/proc` scan, not `pkill`, which slim images lack,
 - on Docker the agent log folder is shared with the sandbox, so every host read or write there goes through `safe_fs.py`, which refuses links, and links in snapshots are dropped,
 - if Harbor cancels the run, metis-v1 still joins the rounds and writes its summary,
-- metis-v2 checks after the run that its subagents reached Claude Code and reports it as `metis.health`,
-- Harbor's Codex agent resumes `--last` on one version and by id on the other. metis-v1-codex keeps the work conversation the only one in `agent/sessions` (journal runs are `--ephemeral`), so both continue the same one,
+- metis-v2 checks after the run that its subagents reached the coding agent and reports it as `metis.health`,
+- Harbor's Codex agent resumes `--last` on one version and by id on the other. metis-v1-codex leaves no journal conversations in `agent/sessions` (those runs are `--ephemeral`), so both continue the same one. If the model started a Codex subagent itself, `--last` can pick that one, which Metis sees by its id and answers with a fresh session,
 - every trial records the Harbor build in `agent/metis/resolved.json`.
 
 The tests run against both Harbor versions in CI. `tests/test_harbor.py` checks the flags in the command Harbor's own `run()` sends.

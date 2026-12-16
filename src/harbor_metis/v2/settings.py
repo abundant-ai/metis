@@ -36,6 +36,7 @@ class Settings(_Strict):
     paths: Paths
     time_budget_sec: float | None = Field(gt=0)
     system_note: str
+    codex_note: str
     subagents: dict[str, Subagent]
 
     @staticmethod

@@ -234,6 +234,23 @@ async def test_codex_journal_run_is_ephemeral_and_untemplated(tmp_path, monkeypa
     assert "--ephemeral" not in work and "PREFIX task" in work
 
 
+async def test_codex_v2_flags_reach_the_command(tmp_path, monkeypatch):
+    from harbor_metis import MetisV2Codex
+
+    agent = MetisV2Codex(
+        logs_dir=tmp_path / "agent",
+        model_name="openai/gpt-4o",
+        deliverables="/app/method",
+    )
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
+    env = CodexEnv()
+    await agent.run("task", env, SimpleNamespace(metadata=None))
+    (command,) = [c for c in env.commands if "codex exec" in c]
+    flags, _, prompt = command.partition(" -- ")
+    assert "developer_instructions=" in flags and prompt.startswith("task ")
+    assert 'agents.digger.config_file="/metis/role-digger.toml"' in flags
+
+
 async def test_codex_private_attributes_still_do_what_metis_needs(tmp_path):
     from harbor_metis.base import HARBOR_CODEX_PRIVATE_ATTRIBUTES
 

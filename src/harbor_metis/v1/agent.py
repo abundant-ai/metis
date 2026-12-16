@@ -21,7 +21,7 @@ from harbor.environments.base import BaseEnvironment
 from harbor.models.agent.context import AgentContext
 
 from harbor_metis.base import MetisClaudeCode, harbor_build
-from harbor_metis.common import fill, save_resolved
+from harbor_metis.common import fill, save_resolved, without_resume
 from harbor_metis.safe_fs import UnsafePath, read_inside, write_inside
 from harbor_metis.v1.journal import (
     Entry,
@@ -122,19 +122,6 @@ class Outcome:
     round_path: str | None = None
     # A resume that came back as a new conversation (see V1Loop._session).
     conversation_lost: bool = False
-
-
-def without_resume(capabilities: Any) -> Any:
-    """The controller runs its own sequence of conversations, so Harbor's
-    resume and load (which continue one given conversation) do not apply.
-    Declaring them off makes Harbor refuse them up front."""
-    return capabilities.model_copy(
-        update={
-            name: False
-            for name in ("resume", "load_native_trajectory", "load_atif_trajectory")
-            if name in type(capabilities).model_fields
-        }
-    )
 
 
 class V1Loop:

@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.4.0
+
+### Added
+
+- metis-v2-codex (`harbor_metis:MetisV2Codex`): metis-v2 on OpenAI's Codex CLI. The note goes in as developer instructions, the subagents as Codex agent roles. A `codex_note` setting adds what Codex needs to be told about subagents.
+
+### Changed
+
+- metis-v2's engine-neutral part is `V2Tools`. metis-v2 on Claude Code behaves as before.
+
 ## 0.3.1
 
 ### Fixed

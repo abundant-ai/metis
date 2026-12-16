@@ -58,6 +58,7 @@ HARBOR_OPTIONAL_RESUME_ID = "_resume_session_id"
 # The same for Harbor's Codex agent. Every supported Harbor has these.
 HARBOR_CODEX_PRIVATE_ATTRIBUTES = {
     "_resume": "run() runs `codex exec resume` when it is true",
+    "_base_config": "the trial's own Codex config, read for its instructions",
     "_prompt_template_path": "run() renders the prompt through it when set",
 }
 # Set only on Harbor versions that have it: `codex exec resume <id>`. Older

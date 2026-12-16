@@ -9,6 +9,10 @@ The agent learns about them from a short note added to Claude Code's system
 prompt. The task prompt is not changed, and there is no controller: the run
 starts and ends exactly as plain Claude Code does.
 
+V2Tools is the part that does not depend on the coding agent: the settings,
+the prompts, and the install of the two commands. MetisV2 adds what is Claude
+Code's own. MetisV2Codex (codex.py) does the same for Codex.
+
 How it plugs into Harbor (through MetisClaudeCode, see base.py):
 - the system note goes in as the `append_system_prompt` option, so Harbor
   keeps it when it rebuilds options (for example on a network policy change),
@@ -95,7 +99,9 @@ class Layout:
         }
 
 
-def make_layout(settings: Settings, environment_logs_dir: Any) -> Layout:
+def make_layout(
+    settings: Settings, environment_logs_dir: Any, stream_file: str = STREAM_FILE
+) -> Layout:
     logs = str(environment_logs_dir).rstrip("/")
     return Layout(
         deliverables=tuple(settings.paths.deliverables),
@@ -103,7 +109,7 @@ def make_layout(settings: Settings, environment_logs_dir: Any) -> Layout:
         bin_dir=settings.paths.bin_dir.rstrip("/"),
         # Under the agent's log folder, so Harbor collects the record itself.
         record_dir=f"{logs}/metis",
-        transcript=f"{logs}/claude-code.txt",
+        transcript=f"{logs}/{stream_file}",
     )
 
 
@@ -129,22 +135,34 @@ def build_agents(settings: Settings, layout: Layout) -> dict[str, dict[str, Any]
     return agents
 
 
-class MetisV2(MetisClaudeCode):
-    @staticmethod
-    @override
-    def name() -> str:
-        return "metis-v2"
+class V2Tools:
+    """metis-v2 without the coding agent. It is put in front of a Metis base
+    (see base.py); the agent class hands the note and the subagents to its
+    engine and says in `health()` whether they arrived."""
 
-    def __init__(self, logs_dir: Path, *args: Any, **kwargs: Any):
+    # Supplied by the Metis base and Harbor.
+    STREAM_FILE: str
+    logs_dir: Path
+    logger: Any
+
+    def _prepare(self, kwargs: dict[str, Any], *extra_notes: str) -> None:
+        """Settings, paths and prompts, from the agent's kwargs. Called before
+        the base's __init__, because Claude Code's note is one of its kwargs.
+        `extra_notes` name further note settings to add to the system note."""
         settings = load_settings(
             kwargs.get("metis"),
             time_budget_sec=kwargs.get("time_budget_sec"),
             deliverables=kwargs.get("deliverables"),
         )
         layout = make_layout(
-            settings, kwargs.get("environment_logs_dir") or EnvironmentPaths.agent_dir
+            settings,
+            kwargs.get("environment_logs_dir") or EnvironmentPaths.agent_dir,
+            self.STREAM_FILE,
         )
-        note = render(settings, settings.system_note, layout)
+        note = "\n\n".join(
+            render(settings, getattr(settings, name), layout)
+            for name in ("system_note", *extra_notes)
+        )
         agents = build_agents(settings, layout)
         size = len(note.encode()) + len(json.dumps(agents).encode())
         if size > MAX_PROMPT_BYTES:
@@ -152,54 +170,23 @@ class MetisV2(MetisClaudeCode):
                 f"The system note and subagent prompts are {size} bytes, over "
                 f"the {MAX_PROMPT_BYTES} that fit on a command line"
             )
-        # Passed as an option, not set afterwards: Harbor rebuilds options
-        # from these kwargs and would drop anything changed later.
-        own = kwargs.get("append_system_prompt")
-        kwargs["append_system_prompt"] = f"{own}\n\n{note}" if own else note
-        super().__init__(logs_dir, *args, **kwargs)
-        self.metis, self.layout, self._agents = settings, layout, agents
+        self.metis, self.layout = settings, layout
+        self._note, self._agents = note, agents
+
+    def _save_resolved(self) -> None:
         save_resolved(
-            logs_dir,
+            self.logs_dir,
             self.name(),
-            settings.model_dump(),
-            system_note=note,
-            subagents=agents,
+            self.metis.model_dump(),
+            system_note=self._note,
+            subagents=self._agents,
             harbor=harbor_build(),
         )
 
-    @override
-    def extra_cli_flags(self) -> list[str]:
-        if not self._agents:
-            return []
-        return ["--agents", shlex.quote(json.dumps(self._agents))]
-
     def health(self) -> dict[str, Any]:
-        """Did the subagents reach Claude Code? Read from the main session's
-        start event in the collected log, after the run."""
-        try:
-            # The log folder may be shared with the sandbox: no links.
-            lines = (
-                read_inside(Path(self.logs_dir), STREAM_FILE)
-                .decode(errors="replace")
-                .splitlines()
-            )
-        except OSError:
-            return {"ok": False, "stream": "missing"}
-        event = init_event(lines)
-        if event is None:
-            return {"ok": False, "stream": "no start event"}
-        listed = set(event.get("agents") or [])
-        missing = sorted(set(self._agents) - listed)
-        if missing:
-            self.logger.error(f"Metis subagents missing from Claude Code: {missing}")
-        return {
-            "model": event.get("model"),
-            "subagents_expected": sorted(self._agents),
-            "subagents_missing": missing,
-            "ok": not missing,
-        }
+        """Did the subagents reach the coding agent? Read after the run."""
+        raise NotImplementedError
 
-    @override
     def metis_report(self) -> dict[str, Any]:
         health = self.health()
         try:
@@ -211,6 +198,20 @@ class MetisV2(MetisClaudeCode):
         except OSError as e:  # the report below still carries it
             self.logger.warning(f"Could not write metis/health.json: {e}")
         return {"agent": self.name(), "health": health}
+
+    def _stream_lines(self) -> list[str] | None:
+        """The collected JSON output of the run, or None if there is none."""
+        try:
+            # The log folder may be shared with the sandbox: no links.
+            data = read_inside(Path(self.logs_dir), self.STREAM_FILE)
+        except OSError:
+            return None
+        return data.decode(errors="replace").splitlines()
+
+    def extra_files(self) -> dict[str, str]:
+        """Files for the engine, by sandbox path inside the Metis folder. They
+        are uploaded before the install script makes the folder root's."""
+        return {}
 
     def install_script(self) -> str:
         """The root shell script that puts the commands on the PATH and stamps
@@ -242,16 +243,16 @@ class MetisV2(MetisClaudeCode):
             # bit keeping it from replacing root's files in them.
             f"chown -R 0:0 {shlex.quote(lay.home)}",
             f"chmod 755 {shlex.quote(lay.home)} {tool}",
+            *(f"chmod 644 {shlex.quote(path)}" for path in self.extra_files()),
             f"chmod 644 {shlex.quote(lay.config)} "
             f"{shlex.quote(lay.record_dir + '/state.json')}",
             f"chmod 1777 {writable}",
         ]
         return "\n".join(lines)
 
-    @override
     async def configure(self, environment: BaseEnvironment) -> None:
         """Install the two commands. Runs once per trial."""
-        await super().configure(environment)
+        await super().configure(environment)  # type: ignore[misc]
         lay = self.layout
         logs = str(self.environment_logs_dir).rstrip("/")
         if not lay.record_dir.startswith(logs + "/"):
@@ -271,6 +272,10 @@ class MetisV2(MetisClaudeCode):
             local = Path(tmp) / "config.json"
             local.write_text(config)
             await environment.upload_file(local, lay.config)
+            for target, text in self.extra_files().items():
+                local = Path(tmp) / "extra"
+                local.write_text(text)
+                await environment.upload_file(local, target)
         result = await environment.exec(self.install_script(), user="root")
         if result.return_code != 0:
             detail = str(result.stderr or result.stdout or "").strip()[-300:]
@@ -283,3 +288,45 @@ class MetisV2(MetisClaudeCode):
                 f"The agent user cannot run `snapshots` ({lay.bin_dir} not on its "
                 f"PATH, or no access to {lay.home}): {e}"
             ) from e
+
+
+class MetisV2(V2Tools, MetisClaudeCode):
+    @staticmethod
+    @override
+    def name() -> str:
+        return "metis-v2"
+
+    def __init__(self, logs_dir: Path, *args: Any, **kwargs: Any):
+        self._prepare(kwargs)
+        # Passed as an option, not set afterwards: Harbor rebuilds options
+        # from these kwargs and would drop anything changed later.
+        own = kwargs.get("append_system_prompt")
+        kwargs["append_system_prompt"] = f"{own}\n\n{self._note}" if own else self._note
+        super().__init__(logs_dir, *args, **kwargs)
+        self._save_resolved()
+
+    @override
+    def extra_cli_flags(self) -> list[str]:
+        if not self._agents:
+            return []
+        return ["--agents", shlex.quote(json.dumps(self._agents))]
+
+    @override
+    def health(self) -> dict[str, Any]:
+        """Read from the main session's start event."""
+        lines = self._stream_lines()
+        if lines is None:
+            return {"ok": False, "stream": "missing"}
+        event = init_event(lines)
+        if event is None:
+            return {"ok": False, "stream": "no start event"}
+        listed = set(event.get("agents") or [])
+        missing = sorted(set(self._agents) - listed)
+        if missing:
+            self.logger.error(f"Metis subagents missing from Claude Code: {missing}")
+        return {
+            "model": event.get("model"),
+            "subagents_expected": sorted(self._agents),
+            "subagents_missing": missing,
+            "ok": not missing,
+        }

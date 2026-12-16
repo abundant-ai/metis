@@ -1,4 +1,4 @@
-# metis-v2 settings. Every path and prompt lives here, nothing is fixed in code.
+# metis-v2 and metis-v2-codex settings. Every path and prompt lives here, nothing is fixed in code.
 # Override with the `metis` agent kwarg (a mapping).
 # `time_budget_sec` and `deliverables` can also be passed directly.
 # In an override, a mapping is merged key by key and `null` removes a
@@ -19,12 +19,17 @@ paths:
 # they do not mention time.
 time_budget_sec: null
 
-# Text added to Claude Code's system prompt. The task prompt is not changed.
+# Text added to the coding agent's system prompt (Codex: its developer
+# instructions). The task prompt is not changed.
 # A prompt is a file in this package or the text itself. `$name`
 # placeholders are filled in (see agent.py).
 system_note: prompts/system_note.md
+# metis-v2-codex only: added after the system note. Codex tells its model not
+# to start subagents unless asked, so this asks, and says how they are used.
+codex_note: prompts/codex_note.md
 
-# Subagents offered to the main agent. `tools: null` gives every tool.
+# Subagents offered to the main agent. `tools: null` gives every tool, and is
+# the only choice on Codex, which cannot limit a subagent's tools.
 subagents:
   explorer:
     description: >-
