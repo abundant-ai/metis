@@ -1,6 +1,6 @@
 [project]
 name = "harbor-metis"
-version = "0.3.0"
+version = "0.3.1"
 description = "Metis: harnesses for long research tasks (Harbor agents metis-v1, metis-v1-codex and metis-v2)"
 readme = "README.md"
 requires-python = ">=3.12"

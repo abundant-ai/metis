@@ -408,3 +408,57 @@ def test_compaction_window_reaches_codex_only_when_set(tmp_path, window):
         assert flags == ["-c", "model_auto_compact_token_limit=200000"]
     else:
         assert flags == []
+
+
+def _objects(schema):
+    if isinstance(schema, dict):
+        if schema.get("type") == "object":
+            yield schema
+        for value in schema.values():
+            yield from _objects(value)
+    elif isinstance(schema, list):
+        for value in schema:
+            yield from _objects(value)
+
+
+def test_summary_schema_is_strict_and_matches_the_journal():
+    from harbor_metis.v1.codex import SUMMARY_SCHEMA
+    from harbor_metis.v1.journal import Summary
+
+    # OpenAI's strict mode: every property required, nothing else allowed.
+    for obj in _objects(SUMMARY_SCHEMA):
+        assert obj["additionalProperties"] is False
+        assert sorted(obj["required"]) == sorted(obj["properties"])
+    # The schema's fields are the journal's.
+    assert set(SUMMARY_SCHEMA["properties"]) == set(Summary.model_fields)
+    reply = {
+        "tried": [
+            {
+                "what": "x",
+                "status": "kept",
+                "result": {
+                    "metric": "f1",
+                    "value": 0.6,
+                    "held_out": True,
+                    "source": {"transcript_line": 3},
+                },
+                "evidence": ["a.csv"],
+            },
+            {"what": "y", "status": "failed", "result": None, "evidence": []},
+        ],
+        "untried_ideas": ["z"],
+        "improved": None,
+    }
+    jsonschema = pytest.importorskip("jsonschema")
+    jsonschema.validate(reply, SUMMARY_SCHEMA)
+    assert Summary.model_validate(reply).tried[0].result.value == 0.6
+
+
+async def test_journal_runs_are_held_to_the_schema(tmp_path):
+    agent, env, logs = make(tmp_path, [{"tools": 1}, {"tools": 0}, {"tools": 0}])
+    await run(agent, env)
+    journal_runs = [c for c in agent.calls if "--ephemeral" in c["flags"]]
+    path = "/metis/summary.schema.json"
+    assert journal_runs and journal_runs[0]["flags"][-2:] == ["--output-schema", path]
+    saved = json.loads((env.root / path.lstrip("/")).read_text())
+    assert saved["required"] == ["tried", "untried_ideas", "improved"]

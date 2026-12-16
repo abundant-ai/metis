@@ -234,6 +234,10 @@ class V1Loop:
     async def _setup_engine(self, environment: BaseEnvironment) -> None:
         """Engine files in the sandbox before the first session."""
 
+    def _summarizer_flags(self) -> list[str]:
+        """Flags for one journal-writer run (already shell-quoted)."""
+        return list(self.SUMMARIZER_FLAGS)
+
     # ------------------------------------------------------------ small parts
 
     @property
@@ -444,7 +448,7 @@ class V1Loop:
                     environment,
                     context,
                     templated=False,
-                    one_off_flags=list(self.SUMMARIZER_FLAGS),
+                    one_off_flags=self._summarizer_flags(),
                 ),
                 timeout=timeout,
             )

@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.3.1
+
+### Fixed
+
+- metis-v1-codex: the journal writer runs with `--output-schema`, so its reply is valid JSON in the journal's shape. A preview run had one entry lost to a reply with a missing quote.
+
 ## 0.3.0
 
 ### Added

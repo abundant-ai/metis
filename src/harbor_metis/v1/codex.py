@@ -7,7 +7,8 @@ snapshots, the journal and the stop decision. What differs:
   session is `codex exec resume`, which continues the conversation Codex
   left in `<agent logs>/sessions` (see MetisCodex in base.py).
 - The journal writer runs with `--ephemeral`, so it leaves no conversation
-  behind and the work conversation stays the one to continue. Codex has no
+  behind and the work conversation stays the one to continue, and with
+  `--output-schema`, so its reply is valid JSON in the journal's shape. Codex has no
   read-only switch that works beside Harbor's sandbox bypass, so the writer
   is only told not to change files. It runs after the session's snapshot.
 - Codex reports tokens, not dollars. `turn.completed` holds the
@@ -28,6 +29,7 @@ snapshots, the journal and the stop decision. What differs:
   journal is.
 """
 
+import json
 import shlex
 from collections import Counter
 from typing import Any, override
@@ -80,6 +82,64 @@ exit 1
 """
 
 
+def _nullable(schema: dict) -> dict:
+    return {"anyOf": [schema, {"type": "null"}]}
+
+
+# The journal writer's reply (journal.Summary) as a strict JSON schema, the
+# form `codex exec --output-schema` needs: every property required, nothing
+# else allowed, optional values nullable.
+SUMMARY_SCHEMA = {
+    "type": "object",
+    "additionalProperties": False,
+    "required": ["tried", "untried_ideas", "improved"],
+    "properties": {
+        "tried": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "additionalProperties": False,
+                "required": ["what", "status", "result", "evidence"],
+                "properties": {
+                    "what": {"type": "string"},
+                    "status": {
+                        "type": "string",
+                        "enum": ["kept", "dropped", "failed", "unknown"],
+                    },
+                    "result": _nullable(
+                        {
+                            "type": "object",
+                            "additionalProperties": False,
+                            "required": ["metric", "value", "held_out", "source"],
+                            "properties": {
+                                "metric": {"type": "string"},
+                                "value": {"type": "number"},
+                                "held_out": {"type": ["boolean", "null"]},
+                                "source": _nullable(
+                                    {
+                                        "type": "object",
+                                        "additionalProperties": False,
+                                        "required": ["transcript_line"],
+                                        "properties": {
+                                            "transcript_line": {
+                                                "type": ["integer", "null"]
+                                            }
+                                        },
+                                    }
+                                ),
+                            },
+                        }
+                    ),
+                    "evidence": {"type": "array", "items": {"type": "string"}},
+                },
+            },
+        },
+        "untried_ideas": {"type": "array", "items": {"type": "string"}},
+        "improved": {"type": ["boolean", "null"]},
+    },
+}
+
+
 class MetisV1Codex(V1Loop, MetisCodex):
     """metis-v1 on Codex."""
 
@@ -98,6 +158,27 @@ class MetisV1Codex(V1Loop, MetisCodex):
         self._usage_seen: dict[str, Counter] = {}
         self._tokens: Counter = Counter()
         super().__init__(*args, **kwargs)
+
+    @property
+    def _schema_path(self) -> str:
+        return f"{self._sandbox_dir}/summary.schema.json"
+
+    @override
+    async def _setup_engine(self, environment: BaseEnvironment) -> None:
+        await self._put_text(
+            environment,
+            "summary.schema.json",
+            json.dumps(SUMMARY_SCHEMA, indent=2),
+            self._schema_path,
+        )
+
+    @override
+    def _summarizer_flags(self) -> list[str]:
+        return [
+            *self.SUMMARIZER_FLAGS,
+            "--output-schema",
+            shlex.quote(self._schema_path),
+        ]
 
     @override
     def _configure_compaction(self, window_tokens: int | None) -> None:
